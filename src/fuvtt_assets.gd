@@ -3778,12 +3778,17 @@ func _inspect_webp_bytes(bytes: PackedByteArray) -> Dictionary:
 			alph_pos = pos
 			alph_size = chunk_size
 			alph_comp = ab0 & 3
+		elif c0 == 0x49 and c1 == 0x43 and c2 == 0x43 and c3 == 0x50:
+			# "ICCP"
+			if not has_vp8x or has_image_chunk:
+				return {"ok": false, "unsupported": false, "reason": "invalid_webp_chunk_order"}
 		elif (
-			(c0 == 0x49 and c1 == 0x43 and c2 == 0x43 and c3 == 0x50) # ICCP
-			or (c0 == 0x45 and c1 == 0x58 and c2 == 0x49 and c3 == 0x46) # EXIF
+			(c0 == 0x45 and c1 == 0x58 and c2 == 0x49 and c3 == 0x46) # EXIF
 			or (c0 == 0x58 and c1 == 0x4D and c2 == 0x50 and c3 == 0x20) # XMP 
+			or (c0 == 0x50 and c1 == 0x53 and c2 == 0x41 and c3 == 0x49) # PSAI (Photoshop metadata)
 		):
-			pass
+			if not has_vp8x and not has_image_chunk:
+				return {"ok": false, "unsupported": false, "reason": "invalid_webp_chunk_order"}
 		else:
 			return {"ok": false, "unsupported": false, "reason": "unsupported_webp_chunk"}
 

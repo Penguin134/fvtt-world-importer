@@ -13,11 +13,16 @@ const _SHARED_ASSET_STORE_PATH: String = "res://services/storage/SharedAssetStor
 var _shared_asset_store: Variant = null
 var _allow_mock_store: bool = false
 var _last_lib_rollback: Dictionary = {}
+var _sheet_builder: RefCounted = null
 
 
 func set_shared_asset_store(store: Variant, allow_mock: bool = false) -> void:
 	_shared_asset_store = store
 	_allow_mock_store = allow_mock
+
+
+func set_sheet_builder(sheet_builder: RefCounted) -> void:
+	_sheet_builder = sheet_builder
 
 
 func _to_float(v: Variant, fallback: float = 0.0) -> float:
@@ -335,6 +340,8 @@ func _build_actor_archive_list(actors: Array, actor_keys: Array[String], actor_s
 		if not (actors[i] is Dictionary):
 			continue
 		var act: Dictionary = actors[i] as Dictionary
+		if str(act.get("actor_type", "npc")) == "loot":
+			continue
 		var aid: String = str(act.get("id", ""))
 		var key: String = actor_keys[i] if i < actor_keys.size() else (aid if not aid.is_empty() else ("_idx_%d" % i))
 		var sprite_ref: String = str(actor_sprite_refs.get(key, ""))
@@ -560,6 +567,8 @@ func _register_entity_library(
 			return {"ok": false, "reason": "cancelled", "count": 0}
 		if not (act_var is Dictionary):
 			continue
+		if str((act_var as Dictionary).get("actor_type", "npc")) == "loot":
+			continue
 		var fname_path: String = str((act_var as Dictionary).get("folder_name", "")).strip_edges()
 		if fname_path.is_empty():
 			continue
@@ -623,6 +632,8 @@ func _register_entity_library(
 		if not (actors[i] is Dictionary):
 			continue
 		var act: Dictionary = actors[i] as Dictionary
+		if str(act.get("actor_type", "npc")) == "loot":
+			continue
 		var aid: String = str(act.get("id", ""))
 		var key: String = actor_keys[i] if i < actor_keys.size() else (aid if not aid.is_empty() else ("_idx_%d" % i))
 		var sprite_ref: String = str(actor_sprite_refs.get(key, ""))
@@ -737,6 +748,15 @@ func map_to_world(
 	var include_hidden: bool = _coerce_bool(options.get("include_hidden", true), true)
 	var register_entity_library: bool = _coerce_bool(options.get("register_entity_library", true), true)
 
+	var world_id_str: String = str(world_meta.get("id", "fvtt_world"))
+	var sys_lower: String = str(world_meta.get("system", "")).strip_edges().to_lower()
+	var is_dnd: bool = (sys_lower == "dnd5e" or sys_lower == "dnd5e_legacy" or sys_lower == "5e")
+	var actor_token_uid_map: Dictionary = {}
+	var actor_token_is_active: Dictionary = {}
+	var attached_monster_count: int = 0
+	var attached_bubble_count: int = 0
+	var imported_sheet_count: int = 0
+
 	# Filter actors if caller passed an unfiltered model directly
 	var actors: Array = []
 	var actor_keys: Array[String] = []
@@ -749,7 +769,10 @@ func map_to_world(
 		var atype: String = str(act_d.get("actor_type", "npc"))
 		if atype == "character" and not import_characters:
 			continue
-		if atype != "character" and not import_monsters:
+		if atype == "loot":
+			if not import_scenes and not import_monsters:
+				continue
+		elif atype != "character" and not import_monsters:
 			continue
 		var a_idx: int = actors.size()
 		actors.append(act_d)
@@ -1087,7 +1110,7 @@ func map_to_world(
 					var p_tok_atype: String = str(p_tok.get("actor_type", "npc"))
 					if p_tok_atype == "character" and not import_characters:
 						continue
-					if p_tok_atype != "character" and not import_monsters:
+					if p_tok_atype != "character" and p_tok_atype != "loot" and not import_monsters:
 						continue
 					var p_tok_ref: String = str(p_tok.get("img_ref", ""))
 					if not p_tok_ref.is_empty():
@@ -1283,7 +1306,7 @@ func map_to_world(
 			var tok_atype: String = str(tok.get("actor_type", "npc"))
 			if tok_atype == "character" and not import_characters:
 				continue
-			if tok_atype != "character" and not import_monsters:
+			if tok_atype != "character" and tok_atype != "loot" and not import_monsters:
 				continue
 
 			var tok_ref: String = str(tok.get("img_ref", ""))
@@ -1316,6 +1339,27 @@ func map_to_world(
 			var tok_sval: float = clampf(maxf(0.1, _to_float(tok.get("scale", 1.0), 1.0)), 0.1, 1000.0)
 			var tok_scale := Vector2(tok_sval, tok_sval)
 			var tok_rot: float = deg_to_rad(_to_float(tok.get("rotation", 0.0), 0.0))
+			var tok_name: String = str(tok.get("name", "")).strip_edges()
+			if tok_name.is_empty():
+				tok_name = "Token"
+
+			if tok_atype == "loot":
+				var loot_eid: String = builder.add_object_sprite(
+					"scene:%s:token:%s:%d" % [sc_id, str(tok.get("id", "")), tok_idx],
+					tok_name,
+					tok_center,
+					tok_size,
+					tok_sprite,
+					tok_rot,
+					tok_scale,
+					tok_hidden,
+					"",
+					false
+				)
+				if not loot_eid.is_empty():
+					entity_count += 1
+				continue
+
 			var size_world: Vector2 = tok_size * tok_scale * source_to_world
 			var footprint_r: float = clampf(minf(size_world.x, size_world.y) * 0.5, 0.5, 4096.0)
 
@@ -1331,9 +1375,6 @@ func map_to_world(
 				"owner_peers": PackedInt32Array(),
 				"owner_player_ids": PackedStringArray(),
 			}
-			var tok_name: String = str(tok.get("name", "")).strip_edges()
-			if tok_name.is_empty():
-				tok_name = "Token"
 			var tok_eid: String = builder.add_token(
 				"scene:%s:token:%s:%d" % [sc_id, str(tok.get("id", "")), tok_idx],
 				tok_name,
@@ -1350,22 +1391,45 @@ func map_to_world(
 			if not tok_eid.is_empty():
 				entity_count += 1
 				builder.attach_unit_marker(tok_eid)
+				var aid: String = str(tok.get("actor_id", ""))
+				var linked_act: Dictionary = actor_by_id.get(aid, {})
+				var actor_missing: bool = bool(tok.get("actor_missing", false)) or linked_act.is_empty()
+				if tok_atype == "character" and not aid.is_empty():
+					var sc_is_active: bool = bool(sc.get("active", false))
+					if not actor_token_uid_map.has(aid) or (sc_is_active and not bool(actor_token_is_active.get(aid, false))):
+						actor_token_uid_map[aid] = tok_eid
+						actor_token_is_active[aid] = sc_is_active
+
+				if _sheet_builder != null:
+					var default_tok_ac: int = 10 if is_dnd else 0
+					var tok_hp_max: int = _to_int(tok.get("hp_max", linked_act.get("hp_max", 0) if not linked_act.is_empty() else 0), 0)
+					var tok_hp_val: int = _to_int(tok.get("hp_value", linked_act.get("hp_value", tok_hp_max) if not linked_act.is_empty() else tok_hp_max), tok_hp_max)
+					var tok_hp_temp: int = _to_int(tok.get("hp_temp", linked_act.get("hp_temp", 0) if not linked_act.is_empty() else 0), 0)
+					var tok_ac: int = _to_int(tok.get("ac", linked_act.get("ac", default_tok_ac) if not linked_act.is_empty() else default_tok_ac), default_tok_ac)
+					var tok_has_hp: bool = bool(tok.get("has_hp", tok_hp_max > 0)) and tok_hp_max > 0
+					if is_dnd and tok_atype != "character" and tok_atype != "loot" and not actor_missing and tok_hp_max > 0:
+						var sb_state: Dictionary = _sheet_builder.build_monster_statblock(linked_act, tok, tok_sprite, world_id_str)
+						if not sb_state.is_empty() and builder.attach_parked_component(tok_eid, "res://modules/monster_compendium/comp_monster_statblock.gd", sb_state, false):
+							attached_monster_count += 1
+					if tok_has_hp:
+						var bb_state: Dictionary = _sheet_builder.build_stat_bubble_state(tok_hp_val, tok_hp_max, tok_hp_temp, tok_ac, is_dnd, true, tok_ac > 0)
+						if builder.attach_parked_component(tok_eid, "res://modules/stat_bubbles/comp_stat_bubble.gd", bb_state, false):
+							attached_bubble_count += 1
+
 				var sight_enabled: bool = _coerce_bool(tok.get("sight_enabled", false), false)
-				var sight_range: float = maxf(0.0, _to_float(tok.get("sight_range", 0.0), 0.0))
+				var sight_range: float = clampf(_to_float(tok.get("sight_range", 0.0), 0.0), 0.0, 100000.0)
 				var raw_sight_angle: float = _to_float(tok.get("sight_angle", 360.0), 360.0)
 				var sight_angle: float = 360.0 if (not is_finite(raw_sight_angle) or raw_sight_angle <= 0.0 or raw_sight_angle >= 360.0) else raw_sight_angle
 				if not sight_enabled:
-					var aid: String = str(tok.get("actor_id", ""))
-					var linked_act: Dictionary = actor_by_id.get(aid, {})
 					if not linked_act.is_empty():
 						var senses_d: Dictionary = linked_act.get("senses", {}) if linked_act.get("senses", null) is Dictionary else {}
-						var dv: float = maxf(0.0, _to_float(senses_d.get("darkvision", 0.0), 0.0))
+						var dv: float = clampf(_to_float(senses_d.get("darkvision", 0.0), 0.0), 0.0, 100000.0)
 						if dv > 0.0:
 							sight_enabled = true
 							sight_range = dv
 							sight_angle = 360.0
 				if sight_enabled:
-					var vision_radius_world: float = (maxf(0.0, sight_range) / grid_dist) * 64.0
+					var vision_radius_world: float = clampf((clampf(sight_range, 0.0, 100000.0) / grid_dist) * 64.0, 0.0, 100000.0)
 					builder.attach_simple_vision(tok_eid, vision_radius_world, sight_angle, false, true)
 
 		# Lights (never clipped in padding/negative region)
@@ -1407,8 +1471,8 @@ func map_to_world(
 			if not lt_eid.is_empty():
 				entity_count += 1
 				_suppress_light_fallback_box(builder, lt_eid)
-				var max_range: float = maxf(0.0, maxf(_to_float(lt.get("bright", 0.0), 0.0), _to_float(lt.get("dim", 0.0), 0.0)))
-				var lt_radius_world: float = (max_range / grid_dist) * 64.0
+				var max_range: float = clampf(maxf(_to_float(lt.get("bright", 0.0), 0.0), _to_float(lt.get("dim", 0.0), 0.0)), 0.0, 100000.0)
+				var lt_radius_world: float = clampf((max_range / grid_dist) * 64.0, 0.0, 100000.0)
 				var raw_lt_angle: float = _to_float(lt.get("angle", 360.0), 360.0)
 				var lt_angle: float = 360.0 if (not is_finite(raw_lt_angle) or raw_lt_angle <= 0.0 or raw_lt_angle >= 360.0) else raw_lt_angle
 				builder.attach_simple_light(lt_eid, lt_radius_world, lt_angle, not lt_hidden)
@@ -1438,12 +1502,23 @@ func map_to_world(
 			sprite_path = str(a_res.get("sprite_path", ""))
 		actor_sprite_refs[key] = sprite_path
 
-	# If no scenes imported (0 scenes or import_scenes == false) and actors non-empty, lay out cleanly on Floor 0 "1F"
-	if effective_scenes.is_empty() and not actors.is_empty():
+	# If no scenes imported (0 scenes or import_scenes == false) and non-loot actors non-empty, lay out cleanly on Floor 0 "1F"
+	var standalone_actors: Array = []
+	var standalone_keys: Array[String] = []
+	for i_sa: int in range(actors.size()):
+		if not (actors[i_sa] is Dictionary):
+			continue
+		var act_sa: Dictionary = actors[i_sa] as Dictionary
+		if str(act_sa.get("actor_type", "npc")) == "loot":
+			continue
+		standalone_actors.append(act_sa)
+		standalone_keys.append(actor_keys[i_sa])
+
+	if effective_scenes.is_empty() and not standalone_actors.is_empty():
 		builder.set_active_floor(floor0_uid)
-		var cols: int = maxi(1, int(ceil(sqrt(float(actors.size())))))
+		var cols: int = maxi(1, int(ceil(sqrt(float(standalone_actors.size())))))
 		var spacing: float = world_source_units_per_cell * 1.5
-		for i: int in range(actors.size()):
+		for i: int in range(standalone_actors.size()):
 			if _is_cancelled(session):
 				return {"ok": false, "reason": "cancelled"}
 			if entity_count >= _MAX_ENTITIES:
@@ -1451,8 +1526,8 @@ func map_to_world(
 					entity_cap_warned = true
 					_warn(session, "世界实体总数达到宿主上限 %d，后续实体已截断" % _MAX_ENTITIES)
 				break
-			var act: Dictionary = actors[i] as Dictionary
-			var key: String = actor_keys[i]
+			var act: Dictionary = standalone_actors[i] as Dictionary
+			var key: String = standalone_keys[i]
 			var sprite_path: String = str(actor_sprite_refs.get(key, ""))
 			var col_idx: int = i % cols
 			var row_idx: int = i / cols
@@ -1491,10 +1566,29 @@ func map_to_world(
 			if not eid.is_empty():
 				entity_count += 1
 				builder.attach_unit_marker(eid)
+				var act_id_s: String = str(act.get("id", ""))
+				var act_atype_s: String = str(act.get("actor_type", "npc"))
+				if act_atype_s == "character" and not act_id_s.is_empty() and not actor_token_uid_map.has(act_id_s):
+					actor_token_uid_map[act_id_s] = eid
+				if _sheet_builder != null:
+					var default_act_ac: int = 10 if is_dnd else 0
+					var act_hp_max: int = _to_int(act.get("hp_max", 0), 0)
+					var act_hp_val: int = _to_int(act.get("hp_value", act_hp_max), act_hp_max)
+					var act_hp_temp: int = _to_int(act.get("hp_temp", 0), 0)
+					var act_ac: int = _to_int(act.get("ac", default_act_ac), default_act_ac)
+					var act_has_hp: bool = bool(act.get("has_hp", act_hp_max > 0)) and act_hp_max > 0 and act_atype_s != "loot"
+					if is_dnd and act_atype_s != "character" and act_atype_s != "loot" and act_hp_max > 0:
+						var sb_st: Dictionary = _sheet_builder.build_monster_statblock(act, {}, sprite_path, world_id_str)
+						if not sb_st.is_empty() and builder.attach_parked_component(eid, "res://modules/monster_compendium/comp_monster_statblock.gd", sb_st, false):
+							attached_monster_count += 1
+					if act_has_hp:
+						var bb_st: Dictionary = _sheet_builder.build_stat_bubble_state(act_hp_val, act_hp_max, act_hp_temp, act_ac, is_dnd, true, act_ac > 0)
+						if builder.attach_parked_component(eid, "res://modules/stat_bubbles/comp_stat_bubble.gd", bb_st, false):
+							attached_bubble_count += 1
 				var senses_d: Dictionary = act.get("senses", {}) if act.get("senses", null) is Dictionary else {}
-				var dv: float = maxf(0.0, _to_float(senses_d.get("darkvision", 0.0), 0.0))
+				var dv: float = clampf(_to_float(senses_d.get("darkvision", 0.0), 0.0), 0.0, 100000.0)
 				if dv > 0.0:
-					builder.attach_simple_vision(eid, (dv / 5.0) * 64.0, 360.0, false, true)
+					builder.attach_simple_vision(eid, clampf((dv / 5.0) * 64.0, 0.0, 100000.0), 360.0, false, true)
 
 	# Restore active floor & entry/active scene before writing modules
 	builder.set_active_floor(active_floor_uid)
@@ -1528,6 +1622,45 @@ func map_to_world(
 		}
 		builder.set_module_state("grid_alignment", 1, ga_state)
 
+	# Write world.modules: dnd_character_sheet (D&D PCs only, before fvtt_world_importer budget trimming)
+	if is_dnd and import_characters and _sheet_builder != null:
+		var sheet_state: Dictionary = _sheet_builder.build_character_sheet_module_state(
+			actors,
+			actor_keys,
+			actor_token_uid_map,
+			actor_sprite_refs,
+			world_id_str,
+			session
+		)
+		if not sheet_state.is_empty() and sheet_state.get("cards", {}) is Dictionary:
+			var cards_d: Dictionary = sheet_state["cards"] as Dictionary
+			var card_ids_ordered: Array = cards_d.keys()
+			while not cards_d.is_empty() and (
+				var_to_bytes(sheet_state).size() > 6 * 1024 * 1024
+				or not builder.can_fit_module_state("dnd_character_sheet", 1, sheet_state, _MAX_WORLD_BUDGET_BYTES)
+			):
+				var drop_id: Variant = card_ids_ordered.pop_back()
+				cards_d.erase(drop_id)
+			if not cards_d.is_empty():
+				if builder.set_module_state("dnd_character_sheet", 1, sheet_state):
+					imported_sheet_count = cards_d.size()
+			else:
+				_warn(session, "世界或模块体积接近上限，已省略可选 dnd_character_sheet 模块")
+
+	if imported_sheet_count > 0 or attached_monster_count > 0 or attached_bubble_count > 0:
+		var item_parts: PackedStringArray = PackedStringArray()
+		var mod_names: PackedStringArray = PackedStringArray()
+		if imported_sheet_count > 0:
+			item_parts.append("%d 张 D&D 角色卡" % imported_sheet_count)
+			mod_names.append("「D&D 角色卡」")
+		if attached_monster_count > 0:
+			item_parts.append("%d 个怪物面板" % attached_monster_count)
+			mod_names.append("「怪物图鉴」")
+		if attached_bubble_count > 0:
+			item_parts.append("%d 个属性气泡组件" % attached_bubble_count)
+			mod_names.append("「属性气泡」")
+		_warn(session, "提示：已随世界导入 %s；宿主导入默认不自动勾选可选模块，请在战役设置中开启%s以启用对应功能。" % ["、".join(item_parts), "".join(mod_names)])
+
 	# Write world.modules: fvtt_world_importer with progressive 16/24/30 MiB budget trimming
 	var world_meta_clean: Dictionary = {
 		"id": str(world_meta.get("id", "")),
@@ -1536,6 +1669,7 @@ func map_to_world(
 		"system": str(world_meta.get("system", "")),
 		"system_version": str(world_meta.get("system_version", "")),
 		"source_kind": str(world_meta.get("source_kind", "")),
+		"manifest_kind": str(world_meta.get("manifest_kind", "world")),
 	}
 	var written_module: bool = false
 	for trim_level: int in range(3):
@@ -1555,7 +1689,6 @@ func map_to_world(
 		_warn(session, "世界或模块体积接近上限，已省略可选 fvtt_world_importer 档案模块")
 
 	# 4-gate entity-library registration
-	var world_id_str: String = str(world_meta.get("id", "fvtt_world"))
 	var lib_res: Dictionary = _register_entity_library(
 		world_id_str,
 		actors,

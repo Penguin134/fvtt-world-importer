@@ -91,10 +91,25 @@ static func _parse_file_number(fname: String) -> int:
 	return int(digits)
 
 
+static func _resolve_prefix(collection_name: String) -> String:
+	var clean: String = collection_name.strip_edges().replace("\\", "/")
+	while clean.begins_with("/"):
+		clean = clean.substr(1)
+	while clean.ends_with("/"):
+		clean = clean.substr(0, clean.length() - 1)
+	if clean.is_empty():
+		return ""
+	if clean.contains("/"):
+		return clean
+	return "data/%s" % clean
+
+
 func has_collection(source: RefCounted, collection_name: String) -> bool:
 	if source == null or collection_name.is_empty():
 		return false
-	var prefix: String = "data/%s" % collection_name
+	var prefix: String = _resolve_prefix(collection_name)
+	if prefix.is_empty():
+		return false
 	if source.has_file(prefix + "/CURRENT"):
 		return true
 	var files: PackedStringArray = source.list_files(prefix)
@@ -504,8 +519,8 @@ func read_collection(
 	snappy_impl: RefCounted,
 	session: RefCounted = null
 ) -> Dictionary:
-	var prefix: String = "data/%s" % collection_name
-	if not has_collection(source, collection_name):
+	var prefix: String = _resolve_prefix(collection_name)
+	if prefix.is_empty() or not has_collection(source, collection_name):
 		return {
 			"ok": false,
 			"reason": "leveldb_collection_not_found:" + prefix,
@@ -702,6 +717,7 @@ func read_collection(
 
 	var docs: Array[Dictionary] = []
 	var sublevels: Dictionary = {}
+	var primary_sublevel: String = prefix.get_file()
 
 	for khex_item: Variant in state.keys():
 		var rec_entry: Dictionary = state[khex_item]
@@ -730,7 +746,7 @@ func read_collection(
 				if not sublevels.has(sublevel):
 					sublevels[sublevel] = {}
 				(sublevels[sublevel] as Dictionary)[rec_key] = doc
-				if sublevel == collection_name:
+				if sublevel == primary_sublevel:
 					docs.append(doc)
 				continue
 		docs.append(doc)

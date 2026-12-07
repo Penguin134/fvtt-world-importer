@@ -86,13 +86,28 @@ static func _parse_int64_str(s: String) -> Variant:
 
 
 static func _try_num_to_int(v: Variant) -> Variant:
-	if not _is_num(v):
+	if v == null:
 		return null
-	if v is int:
-		return int(v)
-	var fv: float = float(v)
-	if fv >= -9223372036854775808.0 and fv < 9223372036854775808.0:
-		return int(fv)
+	if _is_num(v):
+		if v is int:
+			return int(v)
+		var fv: float = float(v)
+		if fv >= -9223372036854775808.0 and fv < 9223372036854775808.0:
+			return int(fv)
+		return null
+	if v is String:
+		var s: String = str(v).strip_edges()
+		if s.is_empty():
+			return null
+		var parsed_i64: Variant = _parse_int64_str(s)
+		if parsed_i64 != null:
+			return int(parsed_i64)
+		if s.is_valid_int():
+			return null
+		if s.is_valid_float():
+			var f: float = s.to_float()
+			if is_finite(f) and f >= -9223372036854775808.0 and f < 9223372036854775808.0:
+				return int(f)
 	return null
 
 
@@ -100,19 +115,6 @@ static func _to_int(v: Variant, fallback: int = 0) -> int:
 	var num_int: Variant = _try_num_to_int(v)
 	if num_int != null:
 		return int(num_int)
-	if _is_num(v):
-		return fallback
-	if v is String:
-		var s: String = str(v).strip_edges()
-		var parsed_i64: Variant = _parse_int64_str(s)
-		if parsed_i64 != null:
-			return int(parsed_i64)
-		if s.is_valid_int():
-			return fallback
-		if s.is_valid_float():
-			var f: float = s.to_float()
-			if is_finite(f) and f >= -9223372036854775808.0 and f < 9223372036854775808.0:
-				return int(f)
 	return fallback
 
 
@@ -324,9 +326,18 @@ static func _resolve_folder_path(folder_id: Variant, raw_folders: Dictionary) ->
 	return "/".join(parts)
 
 
-static func _compute_actor_ac(sys: Dictionary, items: Array, dex_mod: int) -> int:
+static func _compute_actor_ac(sys: Dictionary, items: Array, dex_mod: int, system_id: String = "") -> int:
 	var attrs: Dictionary = sys.get("attributes", {}) if sys.get("attributes", null) is Dictionary else {}
 	var ac: Dictionary = attrs.get("ac", {}) if attrs.get("ac", null) is Dictionary else {}
+
+	if system_id.strip_edges().to_lower() == "pf2e":
+		var pf_ov: Variant = _try_num_to_int(ac.get("override", null))
+		if pf_ov != null:
+			return maxi(0, int(pf_ov))
+		var pf_val: Variant = _try_num_to_int(ac.get("value", null))
+		if pf_val != null:
+			return maxi(0, int(pf_val))
+		return 0
 
 	var ov_var: Variant = _try_num_to_int(ac.get("override", null))
 	if ov_var != null:
@@ -477,6 +488,393 @@ static func _pick_child_docs(parent_doc: Dictionary, field: String, sublevel_by_
 	return sublevel_by_parent.get(parent_id, [])
 
 
+static func _extract_trait_list(raw_trait: Variant) -> Array[String]:
+	var out: Array[String] = []
+	var seen: Dictionary = {}
+	var push_str := func(s: String) -> void:
+		var clean: String = s.strip_edges()
+		if not clean.is_empty() and not seen.has(clean):
+			seen[clean] = true
+			out.append(clean)
+	if raw_trait is Dictionary:
+		var td: Dictionary = raw_trait as Dictionary
+		var vals: Variant = td.get("value", null)
+		if vals is Array:
+			for v: Variant in vals as Array:
+				push_str.call(str(v))
+		elif vals is String:
+			for seg: String in str(vals).split(";", false):
+				push_str.call(seg)
+		var custom_s: String = _extract_str(td, "custom", "")
+		if not custom_s.is_empty():
+			for seg2: String in custom_s.split(";", false):
+				for seg3: String in seg2.split(",", false):
+					push_str.call(seg3)
+	elif raw_trait is Array:
+		for v2: Variant in raw_trait as Array:
+			push_str.call(str(v2))
+	elif raw_trait is String:
+		for seg4: String in str(raw_trait).split(";", false):
+			push_str.call(seg4)
+	return out
+
+
+static func _extract_item_desc(isys: Dictionary) -> String:
+	var d_var: Variant = isys.get("description", null)
+	if d_var is Dictionary:
+		return _strip_html(_extract_str(d_var as Dictionary, "value", "")).left(1400)
+	if d_var is String:
+		return _strip_html(str(d_var)).left(1400)
+	return ""
+
+
+static func _extract_item_weight(isys: Dictionary) -> float:
+	var w_var: Variant = isys.get("weight", null)
+	if w_var is Dictionary:
+		return maxf(0.0, _to_float((w_var as Dictionary).get("value", 0.0), 0.0))
+	return maxf(0.0, _to_float(w_var, 0.0))
+
+
+static func _format_dnd4_damage_obj(dmg_obj: Dictionary) -> Array:
+	var formula: String = ""
+	var dtype: String = ""
+	var custom_d: Variant = dmg_obj.get("custom", null)
+	if custom_d is Dictionary and _coerce_bool((custom_d as Dictionary).get("enabled", false), false):
+		formula = _extract_str(custom_d as Dictionary, "formula", "").strip_edges()
+	if formula.is_empty():
+		var num_v: int = _to_int(dmg_obj.get("number", 0), 0)
+		var denom_v: int = _to_int(dmg_obj.get("denomination", 0), 0)
+		var bonus_s: String = str(dmg_obj.get("bonus", "")).strip_edges()
+		if num_v > 0 and denom_v > 0:
+			formula = "%dd%d" % [num_v, denom_v]
+			if not bonus_s.is_empty() and bonus_s != "0":
+				if bonus_s.begins_with("+") or bonus_s.begins_with("-"):
+					formula += bonus_s
+				else:
+					formula += "+" + bonus_s
+		elif not bonus_s.is_empty():
+			formula = bonus_s
+	var types_v: Variant = dmg_obj.get("types", null)
+	if types_v is Array and not (types_v as Array).is_empty():
+		dtype = str((types_v as Array)[0]).strip_edges()
+	if formula.is_empty():
+		return []
+	return [formula, dtype]
+
+
+static func _extract_item_combat_fields(isys: Dictionary) -> Dictionary:
+	var activation_type: String = ""
+	if isys.get("activation", null) is Dictionary:
+		activation_type = _extract_str(isys["activation"] as Dictionary, "type", "").strip_edges().to_lower()
+	var action_type: String = _extract_str(isys, "actionType", "").strip_edges().to_lower()
+	var attack_bonus: Variant = _try_num_to_int(isys.get("attackBonus", null))
+	var damage_parts: Array = []
+
+	var dmg_dict: Dictionary = isys.get("damage", {}) if isys.get("damage", null) is Dictionary else {}
+	var raw_parts: Variant = dmg_dict.get("parts", null)
+	if raw_parts is Array:
+		for p_v: Variant in raw_parts as Array:
+			if p_v is Array and (p_v as Array).size() >= 1:
+				var p_arr: Array = p_v as Array
+				var f_str: String = str(p_arr[0]).strip_edges()
+				var dt_str: String = str(p_arr[1]).strip_edges() if p_arr.size() >= 2 else ""
+				if not f_str.is_empty():
+					damage_parts.append([f_str, dt_str])
+	if damage_parts.is_empty() and dmg_dict.get("base", null) is Dictionary:
+		var base_pair: Array = _format_dnd4_damage_obj(dmg_dict["base"] as Dictionary)
+		if not base_pair.is_empty():
+			damage_parts.append(base_pair)
+
+	# dnd5e 4.x activities fallback
+	if isys.get("activities", null) is Dictionary:
+		var acts_d: Dictionary = isys["activities"] as Dictionary
+		for ak: Variant in acts_d.keys():
+			var act_v: Variant = acts_d[ak]
+			if not (act_v is Dictionary):
+				continue
+			var act_d: Dictionary = act_v as Dictionary
+			if activation_type.is_empty() and act_d.get("activation", null) is Dictionary:
+				activation_type = _extract_str(act_d["activation"] as Dictionary, "type", "").strip_edges().to_lower()
+			var at_kind: String = _extract_str(act_d, "type", "").strip_edges().to_lower()
+			if action_type.is_empty() and not at_kind.is_empty():
+				if at_kind == "attack" and act_d.get("attack", null) is Dictionary:
+					var atk_d: Dictionary = act_d["attack"] as Dictionary
+					var atk_t: Dictionary = atk_d.get("type", {}) if atk_d.get("type", null) is Dictionary else {}
+					var val_t: String = _extract_str(atk_t, "value", "").to_lower()
+					var cls_t: String = _extract_str(atk_t, "classification", "").to_lower()
+					if val_t == "ranged" and cls_t == "spell":
+						action_type = "rsak"
+					elif cls_t == "spell":
+						action_type = "msak"
+					elif val_t == "ranged":
+						action_type = "rwak"
+					else:
+						action_type = "mwak"
+					if attack_bonus == null:
+						attack_bonus = _try_num_to_int(atk_d.get("bonus", null))
+				elif at_kind == "save":
+					action_type = "save"
+				elif at_kind == "heal":
+					action_type = "heal"
+			if damage_parts.is_empty() and act_d.get("damage", null) is Dictionary:
+				var admg: Dictionary = act_d["damage"] as Dictionary
+				if admg.get("parts", null) is Array:
+					for ap_v: Variant in admg["parts"] as Array:
+						if ap_v is Dictionary:
+							var ap_pair: Array = _format_dnd4_damage_obj(ap_v as Dictionary)
+							if not ap_pair.is_empty():
+								damage_parts.append(ap_pair)
+						elif ap_v is Array and (ap_v as Array).size() >= 1:
+							var ap_arr: Array = ap_v as Array
+							var af_str: String = str(ap_arr[0]).strip_edges()
+							var adt_str: String = str(ap_arr[1]).strip_edges() if ap_arr.size() >= 2 else ""
+							if not af_str.is_empty():
+								damage_parts.append([af_str, adt_str])
+
+	return {
+		"activation_type": activation_type,
+		"action_type": action_type,
+		"attack_bonus": attack_bonus,
+		"damage_parts": damage_parts,
+	}
+
+
+static func _normalize_actor_items(actor_items: Array) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for it_v: Variant in actor_items:
+		if not (it_v is Dictionary):
+			continue
+		var it: Dictionary = it_v as Dictionary
+		var itype: String = _extract_str(it, "type", "").strip_edges().to_lower()
+		var iname: String = _extract_str(it, "name", "").strip_edges()
+		if iname.is_empty():
+			continue
+		var isys: Dictionary = {}
+		if it.get("system", null) is Dictionary:
+			isys = it["system"] as Dictionary
+		elif it.get("data", null) is Dictionary:
+			isys = it["data"] as Dictionary
+
+		var equipped: bool = _coerce_bool(_pick_non_null(isys, "equipped", it, "equipped", false), false)
+		var attuned: bool = _coerce_bool(isys.get("attuned", false), false) or (_to_int(isys.get("attunement", 0), 0) >= 2)
+		var quantity: int = maxi(1, _to_int(_pick_non_null(isys, "quantity", it, "quantity", 1), 1))
+		var weight: float = _extract_item_weight(isys)
+		var rarity: String = _extract_str(isys, "rarity", "").strip_edges()
+		var desc: String = _extract_item_desc(isys)
+
+		var type_value: String = ""
+		var type_subtype: String = ""
+		if isys.get("type", null) is Dictionary:
+			var td: Dictionary = isys["type"] as Dictionary
+			type_value = _extract_str(td, "value", "").strip_edges().to_lower()
+			type_subtype = _extract_str(td, "subtype", "").strip_edges().to_lower()
+
+		var prep_d: Dictionary = isys.get("preparation", {}) if isys.get("preparation", null) is Dictionary else {}
+		var prep_mode: String = _extract_str(prep_d, "mode", "prepared").strip_edges().to_lower()
+		var prepared: bool = _coerce_bool(prep_d.get("prepared", false), false)
+
+		var armor_d: Dictionary = isys.get("armor", {}) if isys.get("armor", null) is Dictionary else {}
+		var armor_type: String = type_value if not type_value.is_empty() else _extract_str(armor_d, "type", "").strip_edges().to_lower()
+		var armor_val: int = _to_int(armor_d.get("value", 0), 0) + _to_int(armor_d.get("magicalBonus", 0), 0)
+		var armor_dex: Variant = _try_num_to_int(armor_d.get("dex", null))
+
+		var uses_out: Dictionary = {}
+		if isys.get("uses", null) is Dictionary:
+			var ud: Dictionary = isys["uses"] as Dictionary
+			var umax: int = _to_int(ud.get("max", 0), 0)
+			if umax > 0:
+				var uval: int = _to_int(ud.get("value", umax), umax)
+				var uper: String = _extract_str(ud, "per", "").strip_edges().to_lower()
+				if uper.is_empty() and ud.get("recovery", null) is Array and not (ud["recovery"] as Array).is_empty():
+					var rec0: Variant = (ud["recovery"] as Array)[0]
+					if rec0 is Dictionary:
+						uper = _extract_str(rec0 as Dictionary, "period", "").strip_edges().to_lower()
+				uses_out = {"value": maxi(0, uval), "max": umax, "per": uper}
+
+		var cb_fields: Dictionary = _extract_item_combat_fields(isys)
+		var hit_dice_str: String = ""
+		if isys.get("hd", null) is Dictionary:
+			hit_dice_str = _extract_str(isys["hd"] as Dictionary, "denomination", "").strip_edges()
+		if hit_dice_str.is_empty():
+			hit_dice_str = _extract_str(isys, "hitDice", "").strip_edges()
+		var hd_used: int = _to_int(isys.get("hitDiceUsed", 0), 0)
+		if hd_used == 0 and isys.get("hd", null) is Dictionary:
+			hd_used = _to_int((isys["hd"] as Dictionary).get("spent", 0), 0)
+
+		var src_label: String = ""
+		if isys.get("source", null) is Dictionary:
+			src_label = _extract_str(isys["source"] as Dictionary, "book", _extract_str(isys["source"] as Dictionary, "custom", "")).strip_edges()
+		elif isys.get("source", null) is String:
+			src_label = str(isys["source"]).strip_edges()
+
+		var subclass_ref: String = _extract_str(isys, "subclass", "").strip_edges()
+		if subclass_ref.is_empty():
+			subclass_ref = _extract_str(isys, "classIdentifier", "").strip_edges()
+		var identifier: String = _extract_str(isys, "identifier", "").strip_edges()
+
+		var prop_strs: Array[String] = []
+		var props_v: Variant = isys.get("properties", null)
+		if props_v is Array:
+			for pv: Variant in props_v as Array:
+				var ps: String = str(pv).strip_edges()
+				if not ps.is_empty():
+					prop_strs.append(ps)
+		elif props_v is Dictionary:
+			for pk: Variant in (props_v as Dictionary).keys():
+				if _coerce_bool((props_v as Dictionary)[pk], false):
+					prop_strs.append(str(pk).strip_edges())
+
+		out.append({
+			"name": iname,
+			"type": itype,
+			"equipped": equipped,
+			"attuned": attuned,
+			"quantity": quantity,
+			"weight": weight,
+			"rarity": rarity,
+			"description": desc,
+			"level": _to_int(isys.get("level", 0), 0),
+			"levels": _to_int(isys.get("levels", 0), 0),
+			"identifier": identifier,
+			"subclass": subclass_ref,
+			"hit_dice": hit_dice_str,
+			"hit_dice_used": hd_used,
+			"prepared": prepared,
+			"prep_mode": prep_mode,
+			"activation_type": str(cb_fields["activation_type"]),
+			"action_type": str(cb_fields["action_type"]),
+			"attack_bonus": cb_fields["attack_bonus"],
+			"proficient": _coerce_bool(isys.get("proficient", true), true),
+			"damage_parts": cb_fields["damage_parts"],
+			"properties": prop_strs,
+			"armor": {"type": armor_type, "value": armor_val, "dex": armor_dex},
+			"type_value": type_value,
+			"type_subtype": type_subtype,
+			"uses": uses_out,
+			"source": src_label,
+			"requirements": _extract_str(isys, "requirements", "").strip_edges(),
+		})
+	return out
+
+
+static func _index_token_deltas(raw_deltas: Variant) -> Dictionary:
+	var by_pair: Dictionary = {}
+	var by_exact: Dictionary = {}
+	if raw_deltas is Dictionary:
+		var d: Dictionary = raw_deltas as Dictionary
+		for k_v: Variant in d.keys():
+			var rec_key: String = str(k_v)
+			var doc_v: Variant = d[k_v]
+			if not (doc_v is Dictionary):
+				continue
+			by_exact[rec_key] = doc_v
+			var parts: PackedStringArray = rec_key.split(".", false)
+			if parts.size() >= 2:
+				var pair_k: String = "%s.%s" % [parts[0], parts[1]]
+				if not by_pair.has(pair_k):
+					by_pair[pair_k] = doc_v
+	elif raw_deltas is Array:
+		for doc_v2: Variant in raw_deltas as Array:
+			if not (doc_v2 is Dictionary):
+				continue
+			var doc2: Dictionary = doc_v2 as Dictionary
+			var p_id: String = _extract_str(doc2, "parent", "")
+			var d_id: String = _extract_str(doc2, "_id", "")
+			if not p_id.is_empty():
+				by_pair[p_id] = doc2
+				if not d_id.is_empty():
+					by_exact["%s.%s" % [p_id, d_id]] = doc2
+	return {"by_pair": by_pair, "by_exact": by_exact}
+
+
+static func _resolve_token_vitals(
+	tokdoc: Dictionary,
+	delta_index: Dictionary,
+	sid: String,
+	tid: String,
+	linked_actor: Dictionary,
+	tok_link: bool,
+	system_id: String = ""
+) -> Dictionary:
+	if not linked_actor.is_empty() and str(linked_actor.get("actor_type", "")) == "loot":
+		return {
+			"hp_value": 0,
+			"hp_max": 0,
+			"hp_temp": 0,
+			"ac": 0,
+			"has_hp": false,
+		}
+	var default_ac: int = 0 if system_id.strip_edges().to_lower() == "pf2e" else 10
+	var hp_max: int = maxi(0, _to_int(linked_actor.get("hp_max", 0), 0)) if not linked_actor.is_empty() else 0
+	var hp_value: int = maxi(0, _to_int(linked_actor.get("hp_value", hp_max), hp_max)) if not linked_actor.is_empty() else 0
+	var hp_temp: int = maxi(0, _to_int(linked_actor.get("hp_temp", 0), 0)) if not linked_actor.is_empty() else 0
+	var ac: int = maxi(0, _to_int(linked_actor.get("ac", default_ac), default_ac)) if not linked_actor.is_empty() else default_ac
+
+	var delta_doc: Dictionary = {}
+	var raw_delta: Variant = tokdoc.get("delta", null)
+	if raw_delta is Dictionary and not (raw_delta as Dictionary).is_empty():
+		delta_doc = raw_delta as Dictionary
+	else:
+		var by_exact: Dictionary = delta_index.get("by_exact", {})
+		var by_pair: Dictionary = delta_index.get("by_pair", {})
+		var pair_k: String = "%s.%s" % [sid, tid]
+		if raw_delta is String and not str(raw_delta).is_empty():
+			var exact_k: String = "%s.%s.%s" % [sid, tid, str(raw_delta)]
+			if by_exact.has(exact_k):
+				delta_doc = by_exact[exact_k] as Dictionary
+			elif by_exact.has("%s.%s" % [tid, str(raw_delta)]):
+				delta_doc = by_exact["%s.%s" % [tid, str(raw_delta)]] as Dictionary
+		if delta_doc.is_empty() and by_exact.has(pair_k):
+			delta_doc = by_exact[pair_k] as Dictionary
+		if delta_doc.is_empty() and by_pair.has(pair_k):
+			delta_doc = by_pair[pair_k] as Dictionary
+		if delta_doc.is_empty() and not tid.is_empty() and by_pair.has(tid):
+			delta_doc = by_pair[tid] as Dictionary
+
+	if delta_doc.is_empty() and tokdoc.get("actorData", null) is Dictionary and not (tokdoc["actorData"] as Dictionary).is_empty():
+		delta_doc = tokdoc["actorData"] as Dictionary
+
+	if not tok_link and not delta_doc.is_empty():
+		var ov_sys: Dictionary = {}
+		if delta_doc.get("system", null) is Dictionary:
+			ov_sys = delta_doc["system"] as Dictionary
+		elif delta_doc.get("data", null) is Dictionary:
+			ov_sys = delta_doc["data"] as Dictionary
+		var ov_attrs: Dictionary = ov_sys.get("attributes", {}) if ov_sys.get("attributes", null) is Dictionary else {}
+		if ov_attrs.get("hp", null) is Dictionary:
+			var ov_hp: Dictionary = ov_attrs["hp"] as Dictionary
+			var ov_max: Variant = _try_num_to_int(ov_hp.get("max", null))
+			if ov_max != null:
+				hp_max = maxi(0, int(ov_max))
+			var ov_val: Variant = _try_num_to_int(ov_hp.get("value", null))
+			if ov_val != null:
+				hp_value = maxi(0, int(ov_val))
+			var ov_temp: Variant = _try_num_to_int(ov_hp.get("temp", null))
+			if ov_temp != null:
+				hp_temp = maxi(0, int(ov_temp))
+		if ov_attrs.get("ac", null) is Dictionary:
+			var ov_ac_d: Dictionary = ov_attrs["ac"] as Dictionary
+			var ac_cand: Variant = _try_num_to_int(ov_ac_d.get("override", null))
+			if ac_cand == null:
+				var ov_calc_raw: Variant = ov_ac_d.get("calc", null)
+				var ov_calc_str: String = str(ov_calc_raw).strip_edges().to_lower() if ov_calc_raw is String else ""
+				var ov_flat_allowed: bool = ov_calc_str.is_empty() or ov_calc_str == "flat" or ov_calc_str == "natural"
+				if ov_flat_allowed:
+					ac_cand = _try_num_to_int(ov_ac_d.get("flat", null))
+			if ac_cand == null:
+				ac_cand = _try_num_to_int(ov_ac_d.get("value", null))
+			if ac_cand != null:
+				ac = maxi(0, int(ac_cand))
+
+	return {
+		"hp_value": hp_value,
+		"hp_max": hp_max,
+		"hp_temp": hp_temp,
+		"ac": ac,
+		"has_hp": hp_max > 0,
+	}
+
+
 static func _register_asset(
 	raw_ref: String,
 	world_id: String,
@@ -552,6 +950,90 @@ static func _register_asset(
 	return logical_ref
 
 
+static func _extract_manifest_meta_norm(wj: Dictionary, manifest_kind: String) -> Dictionary:
+	var wid: String = _extract_str(wj, "id", "").strip_edges()
+	if wid.is_empty():
+		wid = _extract_str(wj, "name", "").strip_edges()
+	if wid.is_empty():
+		wid = "fvtt_world"
+	var wtitle: String = _extract_str(wj, "title", "").strip_edges()
+	if wtitle.is_empty():
+		wtitle = wid
+
+	var sys_id: String = _extract_str(wj, "system", "").strip_edges()
+	var sys_ver: String = _extract_str(wj, "systemVersion", "").strip_edges()
+	var rel_v: Variant = wj.get("relationships", null)
+	if rel_v is Dictionary:
+		var rel_sys: Variant = (rel_v as Dictionary).get("systems", null)
+		if rel_sys is Array:
+			for si: Variant in rel_sys as Array:
+				if si is Dictionary:
+					var sd: Dictionary = si as Dictionary
+					var sid_c: String = _extract_str(sd, "id", "").strip_edges()
+					if sys_id.is_empty() and not sid_c.is_empty():
+						sys_id = sid_c
+					if sys_ver.is_empty():
+						var sc_v: Variant = sd.get("compatibility", null)
+						if sc_v is Dictionary:
+							sys_ver = _extract_str(sc_v as Dictionary, "verified", "").strip_edges()
+							if sys_ver.is_empty():
+								sys_ver = _extract_str(sc_v as Dictionary, "minimum", "").strip_edges()
+						if sys_ver.is_empty():
+							sys_ver = _extract_str(sd, "version", "").strip_edges()
+					if not sys_id.is_empty():
+						break
+				elif si is String:
+					var s_str: String = str(si).strip_edges()
+					if sys_id.is_empty() and not s_str.is_empty():
+						sys_id = s_str
+						break
+
+	if sys_id.is_empty():
+		var leg_sys: Variant = wj.get("systems", null)
+		if leg_sys is Array:
+			for lsi: Variant in leg_sys as Array:
+				if lsi is Dictionary:
+					var l_id: String = _extract_str(lsi as Dictionary, "id", "").strip_edges()
+					if not l_id.is_empty():
+						sys_id = l_id
+						break
+				elif lsi is String:
+					var l_str: String = str(lsi).strip_edges()
+					if not l_str.is_empty():
+						sys_id = l_str
+						break
+
+	if sys_id.is_empty():
+		var packs_v: Variant = wj.get("packs", null)
+		if packs_v is Array:
+			for p_v: Variant in packs_v as Array:
+				if p_v is Dictionary:
+					var p_sys: String = _extract_str(p_v as Dictionary, "system", "").strip_edges()
+					if not p_sys.is_empty():
+						sys_id = p_sys
+						break
+
+	var core_ver: String = _extract_str(wj, "coreVersion", "").strip_edges()
+	if core_ver.is_empty():
+		var compat_v: Variant = wj.get("compatibility", null)
+		if compat_v is Dictionary:
+			core_ver = _extract_str(compat_v as Dictionary, "verified", "").strip_edges()
+			if core_ver.is_empty():
+				core_ver = _extract_str(compat_v as Dictionary, "minimum", "").strip_edges()
+	if core_ver.is_empty():
+		core_ver = _extract_str(wj, "compatibleCoreVersion", "").strip_edges()
+	if core_ver.is_empty() and manifest_kind != "module":
+		core_ver = _extract_str(wj, "version", "").strip_edges()
+
+	return {
+		"id": wid,
+		"title": wtitle,
+		"system": sys_id,
+		"system_version": sys_ver,
+		"core_version": core_ver,
+	}
+
+
 func normalize(
 	world_json: Variant = {},
 	collections: Variant = {},
@@ -603,21 +1085,22 @@ func normalize(
 	if not actors_ok:
 		warnings.append("未找到 actors 集合，将按空角色/怪物列表导入")
 
-	var world_id: String = _extract_str(wj, "id", "").strip_edges()
-	if world_id.is_empty():
-		world_id = _extract_str(wj, "name", "").strip_edges()
-	if world_id.is_empty():
-		world_id = "fvtt_world"
-	var world_title: String = _extract_str(wj, "title", "").strip_edges()
-	if world_title.is_empty():
-		world_title = world_id
-	var core_version: String = _extract_str(wj, "coreVersion", "").strip_edges()
-	if core_version.is_empty():
-		core_version = _extract_str(wj, "version", "").strip_edges()
-	if core_version.is_empty():
-		core_version = _extract_str(wj, "compatibleCoreVersion", "").strip_edges()
-	var system_id: String = _extract_str(wj, "system", "").strip_edges()
-	var system_version: String = _extract_str(wj, "systemVersion", "").strip_edges()
+	var manifest_kind: String = _extract_str(opts, "manifest_kind", "").strip_edges().to_lower()
+	if manifest_kind.is_empty() and source != null and source.has_method("get_manifest_kind"):
+		manifest_kind = str(source.get_manifest_kind()).strip_edges().to_lower()
+	if manifest_kind.is_empty():
+		manifest_kind = _extract_str(wj, "manifest_kind", "").strip_edges().to_lower()
+	if manifest_kind.is_empty():
+		manifest_kind = "module" if (wj.get("relationships", null) is Dictionary or (wj.get("packs", null) is Array and _extract_str(wj, "system", "").strip_edges().is_empty())) else "world"
+
+	var m_meta: Dictionary = _extract_manifest_meta_norm(wj, manifest_kind)
+	var world_id: String = str(m_meta["id"])
+	var world_title: String = str(m_meta["title"])
+	var core_version: String = str(m_meta["core_version"])
+	var system_id: String = str(m_meta["system"])
+	var system_version: String = str(m_meta["system_version"])
+	var sys_lower: String = system_id.strip_edges().to_lower()
+	var is_pf2e: bool = (sys_lower == "pf2e")
 	var sk_var: Variant = source.get_source_kind() if (source != null and source.has_method("get_source_kind")) else ""
 	var source_kind: String = str(sk_var) if sk_var is String else ""
 
@@ -639,6 +1122,7 @@ func normalize(
 		"system": system_id,
 		"system_version": system_version,
 		"source_kind": source_kind,
+		"manifest_kind": manifest_kind,
 		"background_ref": world_bg_ref,
 	}
 
@@ -670,7 +1154,13 @@ func normalize(
 		if aname.is_empty():
 			aname = "Unnamed Actor"
 		var raw_type: String = _extract_str(adoc, "type", "npc").strip_edges().to_lower()
-		var actor_type: String = "character" if raw_type == "character" else "npc"
+		var actor_type: String = "npc"
+		if raw_type == "character":
+			actor_type = "character"
+		elif raw_type == "hazard":
+			actor_type = "hazard"
+		elif raw_type == "loot":
+			actor_type = "loot"
 
 		var sys: Dictionary = {}
 		if adoc.get("system", null) is Dictionary:
@@ -685,26 +1175,43 @@ func normalize(
 		var abilities: Dictionary = {}
 		for ab_key: String in ["str", "dex", "con", "int", "wis", "cha"]:
 			var ab_obj: Dictionary = raw_abs.get(ab_key, {}) if raw_abs.get(ab_key, null) is Dictionary else {}
-			var ab_val: int = _to_int(ab_obj.get("value", 10), 10)
+			var ab_val_var: Variant = _try_num_to_int(ab_obj.get("value", null))
 			var ab_mod_var: Variant = _try_num_to_int(ab_obj.get("mod", null))
+			var ab_val: int = int(ab_val_var) if ab_val_var != null else (10 + int(ab_mod_var) * 2 if (is_pf2e and ab_mod_var != null) else 10)
 			var ab_mod: int = int(ab_mod_var) if ab_mod_var != null else int(floor((float(ab_val) - 10.0) / 2.0))
-			abilities[ab_key] = {"value": ab_val, "mod": ab_mod}
+			var ab_prof_raw: Variant = ab_obj.get("proficient", 0)
+			var ab_prof: bool = (_to_float(ab_prof_raw, 0.0) > 0.0) or _coerce_bool(ab_prof_raw, false)
+			var ab_save_var: Variant = _try_num_to_int(ab_obj.get("save", null))
+			abilities[ab_key] = {
+				"value": ab_val,
+				"mod": ab_mod,
+				"proficient": ab_prof,
+				"save_bonus": ab_save_var,
+			}
 
 		var dex_mod: int = int((abilities["dex"] as Dictionary)["mod"])
-		var ac: int = _compute_actor_ac(sys, actor_items, dex_mod)
+		var ac: int = _compute_actor_ac(sys, actor_items, dex_mod, system_id)
 
 		var attrs: Dictionary = sys.get("attributes", {}) if sys.get("attributes", null) is Dictionary else {}
 		var hp_obj: Dictionary = attrs.get("hp", {}) if attrs.get("hp", null) is Dictionary else {}
-		var hp_max: int = _to_int(hp_obj.get("max", 0), 0)
+		var hp_max: int = maxi(0, _to_int(hp_obj.get("max", 0), 0))
 		var hp_val_var: Variant = _try_num_to_int(hp_obj.get("value", null))
-		var hp_value: int = int(hp_val_var) if hp_val_var != null else hp_max
-		var hp_temp: int = _to_int(hp_obj.get("temp", 0), 0)
+		var hp_value: int = maxi(0, int(hp_val_var)) if hp_val_var != null else hp_max
+		var hp_temp: int = maxi(0, _to_int(hp_obj.get("temp", 0), 0))
+		var hp_formula: String = _extract_str(hp_obj, "formula", "").strip_edges()
+		if actor_type == "loot":
+			hp_max = 0
+			hp_value = 0
+			hp_temp = 0
+			ac = 0
+		var has_hp: bool = (actor_type != "loot") and (hp_max > 0)
 
 		var details: Dictionary = sys.get("details", {}) if sys.get("details", null) is Dictionary else {}
+		var raw_lvl: Variant = details.get("level", null)
+		var lvl_var: Variant = _try_num_to_int((raw_lvl as Dictionary).get("value", null)) if (raw_lvl is Dictionary) else _try_num_to_int(raw_lvl)
 		var cr_or_level: float = 0.0
 		var class_summary_parts: Array[String] = []
 		if actor_type == "character":
-			var lvl_var: Variant = _try_num_to_int(details.get("level", null))
 			if lvl_var != null:
 				cr_or_level = float(int(lvl_var))
 			else:
@@ -721,21 +1228,124 @@ func normalize(
 						if not cname.is_empty():
 							class_summary_parts.append("%s %d" % [cname, clvl])
 				cr_or_level = float(lvl_sum)
+		elif is_pf2e or (details.get("cr", null) == null and lvl_var != null):
+			cr_or_level = float(int(lvl_var)) if lvl_var != null else 0.0
 		else:
 			cr_or_level = _parse_cr(details.get("cr", 0))
 
 		var sub_type: String = ""
+		var type_custom: String = ""
+		var type_subtype: String = ""
 		var dtype_var: Variant = details.get("type", null)
 		if dtype_var is Dictionary:
 			var dtype: Dictionary = dtype_var
 			var dval: String = _extract_str(dtype, "value", "").strip_edges().to_lower()
 			var dcust: String = _extract_str(dtype, "custom", "").strip_edges().to_lower()
+			type_custom = _extract_str(dtype, "custom", "").strip_edges()
+			type_subtype = _extract_str(dtype, "subtype", "").strip_edges()
 			if dval == "vehicle" or dcust.contains("vehicle"):
 				sub_type = "vehicle"
 			elif not dval.is_empty():
 				sub_type = dval
 		elif dtype_var is String:
 			sub_type = str(dtype_var).strip_edges().to_lower()
+		if sub_type.is_empty() and raw_type != "character" and raw_type != "npc":
+			sub_type = raw_type
+
+		var raw_skills: Dictionary = sys.get("skills", {}) if sys.get("skills", null) is Dictionary else {}
+		var norm_skills: Dictionary = {}
+		for sk_k_v: Variant in raw_skills.keys():
+			var sk_k: String = str(sk_k_v).strip_edges().to_lower()
+			var sk_v: Variant = raw_skills[sk_k_v]
+			if not (sk_v is Dictionary):
+				continue
+			var sk_d: Dictionary = sk_v as Dictionary
+			var sk_prof: float = _to_float(sk_d.get("value", 0.0), 0.0)
+			var sk_bonuses: Dictionary = sk_d.get("bonuses", {}) if sk_d.get("bonuses", null) is Dictionary else {}
+			var sk_misc: int = _to_int(_pick_non_null(sk_bonuses, "check", sk_d, "bonus", 0), 0)
+			var sk_total: Variant = _try_num_to_int(sk_d.get("total", null))
+			norm_skills[sk_k] = {
+				"value": sk_prof,
+				"bonus": sk_misc,
+				"total": sk_total,
+			}
+
+		var raw_cur: Dictionary = sys.get("currency", {}) if sys.get("currency", null) is Dictionary else {}
+		var currency: Dictionary = {
+			"pp": maxi(0, _to_int(raw_cur.get("pp", 0), 0)),
+			"gp": maxi(0, _to_int(raw_cur.get("gp", 0), 0)),
+			"ep": maxi(0, _to_int(raw_cur.get("ep", 0), 0)),
+			"sp": maxi(0, _to_int(raw_cur.get("sp", 0), 0)),
+			"cp": maxi(0, _to_int(raw_cur.get("cp", 0), 0)),
+		}
+
+		var raw_traits: Dictionary = sys.get("traits", {}) if sys.get("traits", null) is Dictionary else {}
+		var traits: Dictionary = {
+			"size": _extract_str(raw_traits, "size", "med").strip_edges().to_lower(),
+			"di": _extract_trait_list(raw_traits.get("di", null)),
+			"dr": _extract_trait_list(raw_traits.get("dr", null)),
+			"dv": _extract_trait_list(raw_traits.get("dv", null)),
+			"ci": _extract_trait_list(raw_traits.get("ci", null)),
+			"languages": _extract_trait_list(raw_traits.get("languages", null)),
+			"tool_prof": _extract_trait_list(raw_traits.get("toolProf", null)),
+		}
+
+		var raw_spells_obj: Dictionary = sys.get("spells", {}) if sys.get("spells", null) is Dictionary else {}
+		var spell_slots: Dictionary = {}
+		for lv_idx: int in range(1, 10):
+			var sp_k: String = "spell%d" % lv_idx
+			if raw_spells_obj.get(sp_k, null) is Dictionary:
+				var sp_d: Dictionary = raw_spells_obj[sp_k] as Dictionary
+				var sp_max: int = maxi(0, _to_int(_pick_non_null(sp_d, "override", sp_d, "max", 0), 0))
+				var sp_cur: int = clampi(_to_int(sp_d.get("value", sp_max), sp_max), 0, sp_max)
+				if sp_max > 0:
+					spell_slots[str(lv_idx)] = {"current": sp_cur, "max": sp_max}
+		if raw_spells_obj.get("pact", null) is Dictionary:
+			var pact_d: Dictionary = raw_spells_obj["pact"] as Dictionary
+			var pact_max: int = maxi(0, _to_int(_pick_non_null(pact_d, "override", pact_d, "max", 0), 0))
+			var pact_lv: int = clampi(_to_int(pact_d.get("level", 1), 1), 1, 9)
+			if pact_max > 0:
+				var p_cur: int = clampi(_to_int(pact_d.get("value", pact_max), pact_max), 0, pact_max)
+				var existing_slot: Dictionary = spell_slots.get(str(pact_lv), {"current": 0, "max": 0})
+				spell_slots[str(pact_lv)] = {
+					"current": int(existing_slot["current"]) + p_cur,
+					"max": int(existing_slot["max"]) + pact_max,
+				}
+
+		var init_obj: Dictionary = attrs.get("init", {}) if attrs.get("init", null) is Dictionary else {}
+		var init_bonus: int = _to_int(init_obj.get("bonus", 0), 0) + _to_int(init_obj.get("value", 0), 0)
+		var hd_obj: Dictionary = attrs.get("hd", {}) if attrs.get("hd", null) is Dictionary else {}
+		var ac_obj: Dictionary = attrs.get("ac", {}) if attrs.get("ac", null) is Dictionary else {}
+		var ac_note: String = _extract_str(ac_obj, "calc", "").strip_edges()
+		var race_raw: Variant = details.get("race", "")
+		var race_name: String = str(race_raw).strip_edges() if race_raw is String else ""
+		var bg_raw: Variant = details.get("background", "")
+		var bg_name: String = str(bg_raw).strip_edges() if bg_raw is String else ""
+		var details_ext: Dictionary = {
+			"alignment": _extract_str(details, "alignment", "").strip_edges(),
+			"race": race_name,
+			"background": bg_name,
+			"faith": _extract_str(details, "faith", "").strip_edges(),
+			"appearance": _strip_html(_extract_str(details, "appearance", "")),
+			"personality": _strip_html(_extract_str(details, "trait", "")),
+			"ideals": _strip_html(_extract_str(details, "ideal", "")),
+			"bonds": _strip_html(_extract_str(details, "bond", "")),
+			"flaws": _strip_html(_extract_str(details, "flaw", "")),
+			"init_bonus": init_bonus,
+			"spellcasting_ability": _extract_str(attrs, "spellcasting", "").strip_edges().to_lower(),
+			"spelldc": _try_num_to_int(attrs.get("spelldc", null)),
+			"prof": _try_num_to_int(attrs.get("prof", null)),
+			"hd_value": _try_num_to_int(hd_obj.get("value", null)),
+			"hd_max": _try_num_to_int(hd_obj.get("max", null)),
+			"inspiration": _coerce_bool(attrs.get("inspiration", false), false),
+			"exhaustion": clampi(_to_int(attrs.get("exhaustion", 0), 0), 0, 6),
+			"ac_note": ac_note,
+			"type_custom": type_custom,
+			"type_subtype": type_subtype,
+		}
+		var norm_items: Array[Dictionary] = []
+		if not actor_items.is_empty():
+			norm_items = _normalize_actor_items(actor_items)
 
 		var mov: Dictionary = attrs.get("movement", {}) if attrs.get("movement", null) is Dictionary else {}
 		var mov_src: Dictionary = mov.get("speeds", {}) if mov.get("speeds", null) is Dictionary else mov
@@ -747,6 +1357,18 @@ func normalize(
 			"burrow": _to_float(mov_src.get("burrow", 0.0), 0.0),
 			"units": _extract_str(mov, "units", "ft"),
 		}
+		if mov.is_empty() and attrs.get("speed", null) is Dictionary:
+			var sp_d: Dictionary = attrs["speed"] as Dictionary
+			speed["walk"] = maxf(0.0, _to_float(sp_d.get("value", 0.0), 0.0))
+			var other_sp: Variant = sp_d.get("otherSpeeds", null)
+			if other_sp is Array:
+				for osp_v: Variant in other_sp as Array:
+					if osp_v is Dictionary:
+						var osp_d: Dictionary = osp_v as Dictionary
+						var osp_t: String = _extract_str(osp_d, "type", "").strip_edges().to_lower()
+						var osp_val: float = maxf(0.0, _to_float(osp_d.get("value", 0.0), 0.0))
+						if osp_t in ["fly", "swim", "climb", "burrow"]:
+							speed[osp_t] = maxf(float(speed[osp_t]), osp_val)
 		if str(speed["units"]).is_empty():
 			speed["units"] = "ft"
 
@@ -759,6 +1381,24 @@ func normalize(
 			"truesight": _to_float(sen_src.get("truesight", 0.0), 0.0),
 			"units": _extract_str(sen, "units", "ft"),
 		}
+		if sen.is_empty() and sys.get("perception", null) is Dictionary:
+			var perc_d: Dictionary = sys["perception"] as Dictionary
+			details_ext["perception_mod"] = _try_num_to_int(perc_d.get("mod", null))
+			var p_senses: Variant = perc_d.get("senses", null)
+			if p_senses is Array:
+				for ps_v: Variant in p_senses as Array:
+					if ps_v is Dictionary:
+						var ps_d: Dictionary = ps_v as Dictionary
+						var ps_t: String = _extract_str(ps_d, "type", "").strip_edges().to_lower()
+						var ps_r: float = maxf(0.0, _to_float(ps_d.get("range", 0.0), 0.0))
+						if ps_t in ["darkvision", "greater-darkvision", "greater_darkvision", "greaterdarkvision"]:
+							senses["darkvision"] = maxf(float(senses["darkvision"]), ps_r if ps_r > 0.0 else 60.0)
+						elif ps_t in ["blindsight", "echolocation"]:
+							senses["blindsight"] = maxf(float(senses["blindsight"]), ps_r if ps_r > 0.0 else 30.0)
+						elif ps_t == "tremorsense":
+							senses["tremorsense"] = maxf(float(senses["tremorsense"]), ps_r if ps_r > 0.0 else 30.0)
+						elif ps_t == "truesight":
+							senses["truesight"] = maxf(float(senses["truesight"]), ps_r if ps_r > 0.0 else 30.0)
 		if str(senses["units"]).is_empty():
 			senses["units"] = "ft"
 
@@ -817,8 +1457,16 @@ func normalize(
 			"hp_value": hp_value,
 			"hp_max": hp_max,
 			"hp_temp": hp_temp,
+			"hp_formula": hp_formula,
+			"has_hp": has_hp,
 			"cr_or_level": cr_or_level,
 			"abilities": abilities,
+			"skills": norm_skills,
+			"currency": currency,
+			"traits": traits,
+			"details_ext": details_ext,
+			"spell_slots": spell_slots,
+			"items": norm_items,
 			"speed": speed,
 			"senses": senses,
 			"biography": biography,
@@ -840,6 +1488,7 @@ func normalize(
 	var lights_by_scene: Dictionary = _group_sublevel_by_parent(scenes_sublevels.get("scenes.lights", {}))
 	var tiles_by_scene: Dictionary = _group_sublevel_by_parent(scenes_sublevels.get("scenes.tiles", {}))
 	var tokens_by_scene: Dictionary = _group_sublevel_by_parent(scenes_sublevels.get("scenes.tokens", {}))
+	var token_delta_index: Dictionary = _index_token_deltas(scenes_sublevels.get("scenes.tokens.delta", {}))
 
 	var all_scenes: Array[Dictionary] = []
 	var inv_levels: int = 0
@@ -1113,6 +1762,7 @@ func normalize(
 			var default_disp: int = _to_int(linked_actor.get("disposition", -1), -1) if not linked_actor.is_empty() else -1
 			var tok_disp: int = _to_int(_pick_non_null(tokdoc, "disposition", linked_actor, "disposition", default_disp), default_disp)
 			var tok_link: bool = _coerce_bool(_pick_non_null(tokdoc, "actorLink", linked_actor, "actor_link", false), false)
+			var tok_vitals: Dictionary = _resolve_token_vitals(tokdoc, token_delta_index, sid, tid, linked_actor, tok_link, system_id)
 
 			norm_tokens.append({
 				"id": tid,
@@ -1133,6 +1783,11 @@ func normalize(
 				"sight_enabled": sight_enabled,
 				"sight_range": sight_range,
 				"sight_angle": sight_angle,
+				"hp_value": int(tok_vitals["hp_value"]),
+				"hp_max": int(tok_vitals["hp_max"]),
+				"hp_temp": int(tok_vitals["hp_temp"]),
+				"ac": int(tok_vitals["ac"]),
+				"has_hp": bool(tok_vitals["has_hp"]),
 			})
 
 		if sdoc.get("notes", null) is Array:
@@ -1212,7 +1867,7 @@ func normalize(
 				var ttype: String = str(tok.get("actor_type", "npc"))
 				if ttype == "character" and not import_characters:
 					continue
-				if ttype != "character" and not import_monsters:
+				if ttype != "character" and ttype != "loot" and not import_monsters:
 					continue
 				f_tokens.append(tok)
 				if bool(tok.get("actor_missing", false)):
@@ -1244,6 +1899,9 @@ func normalize(
 			if not import_characters:
 				continue
 			selected_char_count += 1
+		elif atype == "loot":
+			if not import_scenes and not import_monsters:
+				continue
 		else:
 			if not import_monsters:
 				continue

@@ -151,8 +151,18 @@ func parse_jsonl(raw_bytes: PackedByteArray) -> Dictionary:
 
 
 func read_collection(source: RefCounted, collection_name: String, session: RefCounted = null) -> Dictionary:
-	var rel_path: String = "data/%s.db" % collection_name
-	if source == null or not source.has_file(rel_path):
+	var clean: String = collection_name.strip_edges().replace("\\", "/")
+	while clean.begins_with("/"):
+		clean = clean.substr(1)
+	while clean.ends_with("/"):
+		clean = clean.substr(0, clean.length() - 1)
+	var rel_path: String = ""
+	if not clean.is_empty():
+		if clean.contains("/"):
+			rel_path = clean if clean.to_lower().ends_with(".db") else (clean + ".db")
+		else:
+			rel_path = "data/%s.db" % clean
+	if rel_path.is_empty() or source == null or not source.has_file(rel_path):
 		return {
 			"ok": false,
 			"reason": "nedb_collection_not_found:" + rel_path,

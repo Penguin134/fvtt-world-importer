@@ -27,6 +27,7 @@ const _DIST_EXTRA: Array[int] = [
 ]
 
 var _source_kind: String = ""
+var _manifest_kind: String = ""
 var _root_path: String = ""
 var _root_name: String = ""
 var _root_prefix: String = ""
@@ -64,6 +65,7 @@ func close() -> void:
 	_zip_decoded_bytes = 0
 	_last_read_error = ""
 	_source_kind = ""
+	_manifest_kind = ""
 	_root_path = ""
 	_root_name = ""
 	_root_prefix = ""
@@ -87,6 +89,10 @@ func get_last_read_error() -> String:
 
 func get_source_kind() -> String:
 	return _source_kind
+
+
+func get_manifest_kind() -> String:
+	return _manifest_kind
 
 
 func get_root_name() -> String:
@@ -245,35 +251,145 @@ func _register_dir_parents(rel_file: String) -> void:
 		slash = dir_rel.rfind("/")
 
 
-func _parse_and_validate_world_json(raw_bytes: PackedByteArray) -> Dictionary:
+static func _first_non_empty_str(d: Dictionary, keys: Array[String]) -> String:
+	for k: String in keys:
+		var v: Variant = d.get(k, null)
+		if v is String:
+			var s: String = (v as String).strip_edges()
+			if not s.is_empty():
+				return s
+	return ""
+
+
+static func extract_manifest_meta(doc: Dictionary, manifest_kind: String = "world") -> Dictionary:
+	var kind: String = manifest_kind.strip_edges().to_lower()
+	if kind.is_empty():
+		kind = "world"
+	var mid: String = _first_non_empty_str(doc, ["id", "name"])
+	var mtitle: String = _first_non_empty_str(doc, ["title"])
+	if mtitle.is_empty():
+		mtitle = mid
+
+	var sys_id: String = _first_non_empty_str(doc, ["system"])
+	var sys_ver: String = _first_non_empty_str(doc, ["systemVersion"])
+
+	var rel_var: Variant = doc.get("relationships", null)
+	if rel_var is Dictionary:
+		var rel_sys: Variant = (rel_var as Dictionary).get("systems", null)
+		if rel_sys is Array:
+			for s_item: Variant in rel_sys as Array:
+				if s_item is Dictionary:
+					var sd: Dictionary = s_item as Dictionary
+					var sid_cand: String = _first_non_empty_str(sd, ["id"])
+					if sys_id.is_empty() and not sid_cand.is_empty():
+						sys_id = sid_cand
+					if sys_ver.is_empty():
+						var s_compat: Variant = sd.get("compatibility", null)
+						if s_compat is Dictionary:
+							sys_ver = _first_non_empty_str(s_compat as Dictionary, ["verified", "minimum"])
+						if sys_ver.is_empty():
+							sys_ver = _first_non_empty_str(sd, ["version"])
+					if not sys_id.is_empty():
+						break
+				elif s_item is String:
+					var s_str: String = (s_item as String).strip_edges()
+					if sys_id.is_empty() and not s_str.is_empty():
+						sys_id = s_str
+						break
+
+	if sys_id.is_empty():
+		var legacy_sys: Variant = doc.get("systems", null)
+		if legacy_sys is Array:
+			for ls_item: Variant in legacy_sys as Array:
+				if ls_item is Dictionary:
+					var ls_id: String = _first_non_empty_str(ls_item as Dictionary, ["id"])
+					if not ls_id.is_empty():
+						sys_id = ls_id
+						break
+				elif ls_item is String:
+					var ls_str: String = (ls_item as String).strip_edges()
+					if not ls_str.is_empty():
+						sys_id = ls_str
+						break
+
+	var packs_arr: Array = []
+	var packs_var: Variant = doc.get("packs", null)
+	if packs_var is Array:
+		packs_arr = packs_var as Array
+		if sys_id.is_empty():
+			for p_item: Variant in packs_arr:
+				if p_item is Dictionary:
+					var p_sys: String = _first_non_empty_str(p_item as Dictionary, ["system"])
+					if not p_sys.is_empty():
+						sys_id = p_sys
+						break
+
+	var core_ver: String = _first_non_empty_str(doc, ["coreVersion"])
+	if core_ver.is_empty():
+		var compat_var: Variant = doc.get("compatibility", null)
+		if compat_var is Dictionary:
+			core_ver = _first_non_empty_str(compat_var as Dictionary, ["verified", "minimum"])
+	if core_ver.is_empty():
+		core_ver = _first_non_empty_str(doc, ["compatibleCoreVersion"])
+	if core_ver.is_empty() and kind != "module":
+		core_ver = _first_non_empty_str(doc, ["version"])
+
+	return {
+		"id": mid,
+		"title": mtitle,
+		"system": sys_id,
+		"system_version": sys_ver,
+		"core_version": core_ver,
+		"packs": packs_arr,
+		"manifest_kind": kind,
+	}
+
+
+func _parse_and_validate_manifest(raw_bytes: PackedByteArray, manifest_kind: String = "world") -> Dictionary:
+	var kind: String = manifest_kind.strip_edges().to_lower()
+	if kind != "module":
+		kind = "world"
+	var label: String = "module.json" if kind == "module" else "world.json"
 	if raw_bytes.is_empty():
-		return {"ok": false, "reason": "world.json 文件为空"}
+		return {"ok": false, "reason": "%s 文件为空" % label}
 	if raw_bytes.size() > _MAX_WORLD_JSON_BYTES:
-		return {"ok": false, "reason": "world.json 体积超过上限"}
+		return {"ok": false, "reason": "%s 体积超过上限" % label}
 	var clean_bytes: PackedByteArray = strip_utf8_bom(raw_bytes)
 	if not is_valid_utf8(clean_bytes):
-		return {"ok": false, "reason": "world.json 不是有效的 UTF-8 文本"}
+		return {"ok": false, "reason": "%s 不是有效的 UTF-8 文本" % label}
 	var text: String = clean_bytes.get_string_from_utf8()
 	var j := JSON.new()
 	var err: Error = j.parse(text)
 	if err != OK or not (j.data is Dictionary):
-		return {"ok": false, "reason": "world.json 不是合法的 JSON 对象"}
+		return {"ok": false, "reason": "%s 不是合法的 JSON 对象" % label}
 	var doc: Dictionary = j.data
 	var id_val: Variant = doc.get("id", "")
 	var name_val: Variant = doc.get("name", "")
 	var has_id: bool = (id_val is String and not str(id_val).strip_edges().is_empty())
 	var has_name: bool = (name_val is String and not str(name_val).strip_edges().is_empty())
 	if not (has_id or has_name):
-		return {"ok": false, "reason": "world.json 缺少有效的 id 或 name 字段"}
+		return {"ok": false, "reason": "%s 缺少有效的 id 或 name 字段" % label}
 	var has_fvtt_marker: bool = false
 	for key: String in ["system", "coreVersion", "version", "title"]:
 		var val: Variant = doc.get(key, null)
 		if val is String and not str(val).strip_edges().is_empty():
 			has_fvtt_marker = true
 			break
+	if not has_fvtt_marker and kind == "module":
+		var meta: Dictionary = extract_manifest_meta(doc, "module")
+		if not str(meta.get("system", "")).is_empty():
+			has_fvtt_marker = true
+		elif doc.get("compatibility", null) is Dictionary and not (doc["compatibility"] as Dictionary).is_empty():
+			has_fvtt_marker = true
+		elif doc.get("packs", null) is Array:
+			has_fvtt_marker = true
 	if not has_fvtt_marker:
-		return {"ok": false, "reason": "JSON 文件不是有效的 FVTT 世界清单（缺少 system/coreVersion/title）"}
+		return {"ok": false, "reason": "JSON 文件不是有效的 FVTT 清单（缺少 system/coreVersion/title）"}
 	return {"ok": true, "doc": doc}
+
+
+func _parse_and_validate_world_json(raw_bytes: PackedByteArray) -> Dictionary:
+	return _parse_and_validate_manifest(raw_bytes, "world")
 
 
 func _scan_dir_recursive(abs_dir: String, rel_prefix: String, depth: int = 0) -> Dictionary:
@@ -984,6 +1100,8 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 	var clean_entries: Array[String] = []
 	var depth0_world: Array[String] = []
 	var depth1_world: Array[String] = []
+	var depth0_module: Array[String] = []
+	var depth1_module: Array[String] = []
 
 	for item: Dictionary in cd_items:
 		var raw_name: String = item["raw_name"]
@@ -1082,17 +1200,26 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 				norm_to_raw[norm_key] = raw_name
 				if is_new_norm:
 					clean_entries.append(norm_key)
-					if clean_parts.size() == 1 and clean_parts[0].to_lower() == "world.json":
-						depth0_world.append(norm_key)
-					elif clean_parts.size() == 2 and clean_parts[1].to_lower() == "world.json":
-						depth1_world.append(norm_key)
+					var leaf_low: String = clean_parts[clean_parts.size() - 1].to_lower()
+					if clean_parts.size() == 1:
+						if leaf_low == "world.json":
+							depth0_world.append(norm_key)
+						elif leaf_low == "module.json":
+							depth0_module.append(norm_key)
+					elif clean_parts.size() == 2:
+						if leaf_low == "world.json":
+							depth1_world.append(norm_key)
+						elif leaf_low == "module.json":
+							depth1_module.append(norm_key)
 
 	var root_prefix: String = ""
 	var root_name: String = clean_path.get_file().get_basename()
 	var wj_norm_key: String = ""
+	var chosen_kind: String = "world"
 	if depth0_world.size() == 1:
 		root_prefix = ""
 		wj_norm_key = depth0_world[0]
+		chosen_kind = "world"
 	elif depth0_world.size() > 1:
 		zf.close()
 		return {"ok": false, "reason": "归档包含多个候选 world.json，无法唯一确定世界根目录"}
@@ -1101,18 +1228,35 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 		root_prefix = d1_parts[0] + "/"
 		root_name = d1_parts[0]
 		wj_norm_key = depth1_world[0]
+		chosen_kind = "world"
 	elif depth1_world.size() > 1:
 		zf.close()
 		return {"ok": false, "reason": "归档包含多个候选 world.json，无法唯一确定世界根目录"}
+	elif depth0_module.size() == 1:
+		root_prefix = ""
+		wj_norm_key = depth0_module[0]
+		chosen_kind = "module"
+	elif depth0_module.size() > 1:
+		zf.close()
+		return {"ok": false, "reason": "归档包含多个候选 module.json，无法唯一确定模组根目录"}
+	elif depth1_module.size() == 1:
+		var d1m_parts: PackedStringArray = depth1_module[0].split("/", false)
+		root_prefix = d1m_parts[0] + "/"
+		root_name = d1m_parts[0]
+		wj_norm_key = depth1_module[0]
+		chosen_kind = "module"
+	elif depth1_module.size() > 1:
+		zf.close()
+		return {"ok": false, "reason": "归档包含多个候选 module.json，无法唯一确定模组根目录"}
 	else:
 		zf.close()
-		return {"ok": false, "reason": "归档内未在根目录或一级子目录找到 world.json"}
+		return {"ok": false, "reason": "归档内未在根目录或一级子目录找到 world.json 或 module.json"}
 
 	var wj_zip_entry: String = str(norm_to_raw[wj_norm_key])
 	var wj_meta: Dictionary = validated_entries[wj_zip_entry]
 	if int(wj_meta["uncomp_size"]) > _MAX_WORLD_JSON_BYTES:
 		zf.close()
-		return {"ok": false, "reason": "world.json 体积超过上限"}
+		return {"ok": false, "reason": "%s 体积超过上限" % ("module.json" if chosen_kind == "module" else "world.json")}
 
 	_zip_file = zf
 	_zip_file_len = flen
@@ -1126,12 +1270,13 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 		return {"ok": false, "reason": wj_err}
 
 	var wbytes_zip: PackedByteArray = wj_read_res["data"]
-	var parsed_zip: Dictionary = _parse_and_validate_world_json(wbytes_zip)
+	var parsed_zip: Dictionary = _parse_and_validate_manifest(wbytes_zip, chosen_kind)
 	if not bool(parsed_zip.get("ok", false)):
 		close()
-		return {"ok": false, "reason": str(parsed_zip.get("reason", "world.json 无效"))}
+		return {"ok": false, "reason": str(parsed_zip.get("reason", "清单文件无效"))}
 
 	_source_kind = "zip"
+	_manifest_kind = chosen_kind
 	_root_path = clean_path
 	_root_name = root_name
 	_root_prefix = root_prefix
@@ -1154,6 +1299,7 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 	return {
 		"ok": true,
 		"source_kind": _source_kind,
+		"manifest_kind": _manifest_kind,
 		"root_name": _root_name,
 		"world_json_bytes": _world_json_bytes,
 		"world_json": _world_json,
@@ -1177,21 +1323,24 @@ func open(path: String) -> Dictionary:
 
 	var ext: String = clean_path.get_extension().to_lower()
 	if ext == "json":
-		if clean_path.get_file().to_lower() != "world.json":
-			return {"ok": false, "reason": "请选择 FVTT 世界清单文件 world.json（当前：%s）" % clean_path.get_file()}
+		var fname_low: String = clean_path.get_file().to_lower()
+		if fname_low != "world.json" and fname_low != "module.json":
+			return {"ok": false, "reason": "请选择 FVTT 清单文件 world.json 或 module.json（当前：%s）" % clean_path.get_file()}
+		var kind: String = "module" if fname_low == "module.json" else "world"
 		var wf: FileAccess = FileAccess.open(clean_path, FileAccess.READ)
 		if wf == null:
-			return {"ok": false, "reason": "无法读取 world.json"}
+			return {"ok": false, "reason": "无法读取 %s" % fname_low}
 		var wf_len: int = maxi(0, int(wf.get_length()))
 		var wbytes: PackedByteArray = wf.get_buffer(wf_len) if wf_len > 0 else PackedByteArray()
 		wf.close()
-		var parsed: Dictionary = _parse_and_validate_world_json(wbytes)
+		var parsed: Dictionary = _parse_and_validate_manifest(wbytes, kind)
 		if not bool(parsed.get("ok", false)):
-			return {"ok": false, "reason": str(parsed.get("reason", "world.json 无效"))}
+			return {"ok": false, "reason": str(parsed.get("reason", "%s 无效" % fname_low))}
 		var base_dir: String = clean_path.get_base_dir()
 		if not DirAccess.dir_exists_absolute(base_dir):
-			return {"ok": false, "reason": "world.json 所在目录不存在"}
+			return {"ok": false, "reason": "%s 所在目录不存在" % fname_low}
 		_source_kind = "dir"
+		_manifest_kind = kind
 		_root_path = base_dir
 		_root_name = base_dir.get_file()
 		_root_prefix = ""
@@ -1205,6 +1354,7 @@ func open(path: String) -> Dictionary:
 		return {
 			"ok": true,
 			"source_kind": _source_kind,
+			"manifest_kind": _manifest_kind,
 			"root_name": _root_name,
 			"world_json_bytes": _world_json_bytes,
 			"world_json": _world_json,
@@ -1389,8 +1539,27 @@ func resolve_asset_ref(ref: String, world_id: String = "") -> Dictionary:
 		var rp: String = "worlds/" + _root_name.strip_edges().to_lower() + "/"
 		if norm_low.begins_with(rp):
 			var cand_r: String = norm.substr(rp.length())
-			if not (cand_r in candidates):
+			if not cand_r.is_empty() and not (cand_r in candidates):
 				candidates.append(cand_r)
+	if _manifest_kind != "world":
+		var mod_pids: Array[String] = []
+		var wid_clean: String = world_id.strip_edges()
+		if not wid_clean.is_empty():
+			mod_pids.append(wid_clean)
+		var wj_id_raw: Variant = _world_json.get("id", null)
+		if wj_id_raw is String:
+			var wj_id_clean: String = (wj_id_raw as String).strip_edges()
+			if not wj_id_clean.is_empty() and not (wj_id_clean in mod_pids):
+				mod_pids.append(wj_id_clean)
+		var rname_clean: String = _root_name.strip_edges()
+		if not rname_clean.is_empty() and not (rname_clean in mod_pids):
+			mod_pids.append(rname_clean)
+		for pid: String in mod_pids:
+			var mp: String = "modules/" + pid.to_lower() + "/"
+			if norm_low.begins_with(mp):
+				var cand_m: String = norm.substr(mp.length())
+				if not cand_m.is_empty() and not (cand_m in candidates):
+					candidates.append(cand_m)
 	if not (norm in candidates):
 		candidates.append(norm)
 

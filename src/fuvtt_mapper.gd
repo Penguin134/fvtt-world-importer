@@ -383,8 +383,9 @@ func _attach_unit_rich_components(
 	monster_comp_script: String = _OLD_MONSTER_SCRIPT,
 	tok: Dictionary = {},
 	world_id: String = ""
-) -> void:
+) -> bool:
 	builder.attach_unit_marker(eid)
+	var attached_monster: bool = false
 
 	var vit_src: Dictionary = tok if (not tok.is_empty() and tok.has("has_hp")) else linked_act
 	var has_hp: bool = bool(vit_src.get("has_hp", not is_pf2e))
@@ -451,7 +452,8 @@ func _attach_unit_rich_components(
 			sb_copy["ac"] = ac_val
 			sb_copy["hp_locked"] = true
 			sb_copy["statblock_locked"] = true
-			builder.attach_component(eid, monster_comp_script, sb_copy, false)
+			if builder.attach_component(eid, monster_comp_script, sb_copy, false):
+				attached_monster = true
 
 	# 4. Left Character Roster (comp_character_roster_member on PCs & linked allies)
 	if is_roster_candidate:
@@ -490,6 +492,7 @@ func _attach_unit_rich_components(
 			slot_idx += 1
 		if not slots_dict.is_empty():
 			builder.attach_component(eid, _COMP_BACKPACK_SCRIPT, {"slots": slots_dict, "revision": ""}, false)
+	return attached_monster
 
 
 func _build_actor_library_unit_row(
@@ -2369,6 +2372,7 @@ func _register_entity_library(
 	var records: Dictionary = read_res.get("records", {}) if read_res.get("records", null) is Dictionary else {}
 	var current_rev: String = str(read_res.get("revision", ""))
 	var registered_count: int = 0
+	var wrote_legacy_monster: bool = false
 	var mutations: Array[Dictionary] = []
 
 	if _shared_asset_store.has_method("WriteLibraryBatch"):
@@ -2450,7 +2454,9 @@ func _register_entity_library(
 				row_name_b,
 				target_folder_id_b,
 				sprite_ref_b,
-				row_size_b
+				row_size_b,
+				is_pf2e,
+				monster_comp_script
 			)
 			var desired_ub: PackedByteArray = var_to_bytes(unit_row_b)
 			if not planned_by_id.has(row_id_b):
@@ -2627,9 +2633,17 @@ func _register_entity_library(
 			monster_comp_script
 		)
 		var desired_u: PackedByteArray = var_to_bytes(unit_row)
+		var lib_has_legacy_sb: bool = (
+			not is_pf2e
+			and monster_comp_script == _LEGACY_MONSTER_SCRIPT
+			and str(act.get("actor_type", "npc")) != "character"
+			and bool(act.get("has_hp", true))
+		)
 		var expected_u: PackedByteArray = records.get(row_id, PackedByteArray())
 		if desired_u == expected_u:
 			registered_count += 1
+			if lib_has_legacy_sb:
+				wrote_legacy_monster = true
 			continue
 		var wu_res: Dictionary = _parse_json_dict(
 			_shared_asset_store.WriteLibraryRecord(global_root, row_id, expected_u, desired_u, current_rev)
@@ -2643,6 +2657,8 @@ func _register_entity_library(
 			})
 			records[row_id] = desired_u
 			registered_count += 1
+			if lib_has_legacy_sb:
+				wrote_legacy_monster = true
 		else:
 			_warn(session, "写入素材库单位失败（%s）：%s" % [row_name, str(wu_res.get("reason", "unknown"))])
 
@@ -2655,7 +2671,7 @@ func _register_entity_library(
 		"mutations": mutations,
 		"rev": current_rev,
 	}
-	return {"ok": true, "count": registered_count}
+	return {"ok": true, "count": registered_count, "wrote_legacy_monster": wrote_legacy_monster}
 
 
 func map_to_world(
@@ -3360,6 +3376,7 @@ func map_to_world(
 	var primary_entity_by_actor_id: Dictionary = {}
 	var primary_entity_active_by_actor_id: Dictionary = {}
 	var any_fog_exploration: bool = false
+	var wrote_legacy_monster: bool = false
 
 	for s_idx: int in range(effective_scenes.size()):
 		if _is_cancelled(session):
@@ -3783,7 +3800,7 @@ func map_to_world(
 
 				if not is_standalone_prop:
 					var is_roster: bool = (tok_atype == "character" or (has_player_own and tok_link))
-					_attach_unit_rich_components(
+					var tok_wrote_sb: bool = _attach_unit_rich_components(
 						builder,
 						tok_eid,
 						tok_name,
@@ -3797,6 +3814,8 @@ func map_to_world(
 						tok,
 						world_id_str
 					)
+					if tok_wrote_sb and monster_comp_script == _LEGACY_MONSTER_SCRIPT:
+						wrote_legacy_monster = true
 					if write_l1_kernel and not is_pf2e:
 						l1_entities_out[tok_eid] = _build_l1_entity_slot(tok_eid, tok_name, tok_atype, tok_hidden, linked_act)
 
@@ -4081,7 +4100,9 @@ func map_to_world(
 					entity_links_out[eid] = aid_f0
 					if not primary_entity_by_actor_id.has(aid_f0):
 						primary_entity_by_actor_id[aid_f0] = eid
-				_attach_unit_rich_components(builder, eid, aname, sprite_path, atype_f0, is_pc, is_pc, act, is_pf2e, monster_comp_script, {}, world_id_str)
+				var f0_wrote_sb: bool = _attach_unit_rich_components(builder, eid, aname, sprite_path, atype_f0, is_pc, is_pc, act, is_pf2e, monster_comp_script, {}, world_id_str)
+				if f0_wrote_sb and monster_comp_script == _LEGACY_MONSTER_SCRIPT:
+					wrote_legacy_monster = true
 				if write_l1_kernel and not is_pf2e:
 					l1_entities_out[eid] = _build_l1_entity_slot(eid, aname, atype_f0, false, act)
 				if is_pc:
@@ -4179,7 +4200,7 @@ func map_to_world(
 					else:
 						_warn(session, "世界或模块体积接近上限，已省略可选 %s 模块" % sheet_module_id)
 
-		if write_l1_kernel and (wrote_l1 or wrote_sheet):
+		if write_l1_kernel and ((wrote_sheet and sheet_module_id == "legacy_dnd_character_sheet") or wrote_legacy_monster):
 			_warn(session, "[Obsolete] 已同时写入新版 L1/dnd5e 规则实体与旧版 legacy_dnd_character_sheet / legacy_monster_statblock 过渡兼容数据；旧版模块后续版本不再支持，建议启用 L2 插件 dnd5e。")
 		if is_fus_host and (monster_comp_script.is_empty() or sheet_module_id.is_empty()):
 			var skip_msg: String = "当前宿主已移除旧版 D&D 角色卡与怪物图鉴兼容模块，已跳过旧版兼容数据写入"
@@ -4267,6 +4288,20 @@ func map_to_world(
 	)
 	if not bool(lib_res.get("ok", false)):
 		return {"ok": false, "reason": str(lib_res.get("reason", "cancelled"))}
+	if (
+		not is_pf2e
+		and write_l1_kernel
+		and bool(lib_res.get("wrote_legacy_monster", false))
+		and not (sheet_module_id == "legacy_dnd_character_sheet" and not actors.is_empty())
+	):
+		var already_obsolete: bool = false
+		if session != null and session.has_method("get_warnings"):
+			for w_ex: Variant in session.get_warnings():
+				if str(w_ex).contains("[Obsolete]"):
+					already_obsolete = true
+					break
+		if not already_obsolete:
+			_warn(session, "[Obsolete] 已同时写入新版 L1/dnd5e 规则实体与旧版 legacy_dnd_character_sheet / legacy_monster_statblock 过渡兼容数据；旧版模块后续版本不再支持，建议启用 L2 插件 dnd5e。")
 
 	return {
 		"ok": true,

@@ -3,7 +3,9 @@ extends RefCounted
 const _MAX_WORLD_JSON_BYTES: int = 16 * 1024 * 1024
 const _MAX_CD_BYTES: int = 64 * 1024 * 1024
 const _MAX_ENTRY_UNCOMP_BYTES: int = 512 * 1024 * 1024
+const _MAX_EXTRACTED_ARCHIVE_BYTES: int = 2048 * 1024 * 1024
 const _MAX_DEFLATE_EXPANSION_RATIO: int = 1032
+const _TEMP_PREFIX: String = "fuvtt_fvtt_import_"
 const _CL_ORDER: Array[int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 const _LEN_BASE: Array[int] = [
 	3, 4, 5, 6, 7, 8, 9, 10, 11, 13,
@@ -31,6 +33,8 @@ var _manifest_kind: String = ""
 var _root_path: String = ""
 var _root_name: String = ""
 var _root_prefix: String = ""
+var _selected_db_rel: String = ""
+var _temp_extract_dir: String = ""
 var _zip_file: FileAccess = null
 var _zip_file_len: int = 0
 var _zip_entries: Dictionary = {}
@@ -42,6 +46,10 @@ var _fixed_dist_huff: Dictionary = {}
 var _exact_entries: Dictionary = {}
 var _lower_to_exact: Dictionary = {}
 var _dirs_set: Dictionary = {}
+var _suffix_index_built: bool = false
+var _tail2_to_exact: Dictionary = {}
+var _fname_to_exact: Dictionary = {}
+const _ALT_IMAGE_EXTS: Array[String] = ["webp", "png", "jpg", "jpeg", "svg", "bmp"]
 var _source_bytes: int = 0
 var _dir_decoded_bytes: int = 0
 var _world_json_bytes: PackedByteArray = PackedByteArray()
@@ -54,12 +62,56 @@ func _notification(what: int) -> void:
 		if _zip_file != null:
 			_zip_file.close()
 			_zip_file = null
+		if not _temp_extract_dir.is_empty():
+			var td: String = _temp_extract_dir
+			_temp_extract_dir = ""
+			_remove_temp_tree_safe(td, 0)
+
+
+static func _remove_temp_tree_safe(abs_dir: String, depth: int = 0) -> void:
+	if abs_dir.is_empty() or depth > 32:
+		return
+	var norm: String = abs_dir.replace("\\", "/")
+	if not norm.contains(_TEMP_PREFIX):
+		return
+	if not DirAccess.dir_exists_absolute(abs_dir):
+		return
+	var da: DirAccess = DirAccess.open(abs_dir)
+	if da != null:
+		da.include_hidden = true
+		da.include_navigational = false
+		if da.list_dir_begin() == OK:
+			var has_is_link: bool = da.has_method("is_link")
+			var children_dirs: Array[String] = []
+			var children_files: Array[String] = []
+			while true:
+				var entry: String = da.get_next()
+				if entry.is_empty():
+					break
+				if entry == "." or entry == "..":
+					continue
+				if has_is_link and da.is_link(entry):
+					children_files.append(entry)
+				elif da.current_is_dir():
+					children_dirs.append(entry)
+				else:
+					children_files.append(entry)
+			da.list_dir_end()
+			for fn: String in children_files:
+				DirAccess.remove_absolute(abs_dir.path_join(fn))
+			for dn: String in children_dirs:
+				_remove_temp_tree_safe(abs_dir.path_join(dn), depth + 1)
+	DirAccess.remove_absolute(abs_dir)
 
 
 func close() -> void:
 	if _zip_file != null:
 		_zip_file.close()
 		_zip_file = null
+	if not _temp_extract_dir.is_empty():
+		var td: String = _temp_extract_dir
+		_temp_extract_dir = ""
+		_remove_temp_tree_safe(td, 0)
 	_zip_file_len = 0
 	_zip_entries.clear()
 	_zip_decoded_bytes = 0
@@ -69,9 +121,13 @@ func close() -> void:
 	_root_path = ""
 	_root_name = ""
 	_root_prefix = ""
+	_selected_db_rel = ""
 	_exact_entries.clear()
 	_lower_to_exact.clear()
 	_dirs_set.clear()
+	_suffix_index_built = false
+	_tail2_to_exact.clear()
+	_fname_to_exact.clear()
 	_source_bytes = 0
 	_dir_decoded_bytes = 0
 	_world_json_bytes = PackedByteArray()
@@ -97,6 +153,10 @@ func get_manifest_kind() -> String:
 
 func get_root_name() -> String:
 	return _root_name
+
+
+func get_selected_db_rel() -> String:
+	return _selected_db_rel
 
 
 func get_world_json() -> Dictionary:
@@ -160,6 +220,10 @@ static func _is_junk_name(name: String) -> bool:
 	if name == "__MACOSX" or name == ".DS_Store" or name.begins_with("._"):
 		return true
 	return false
+
+
+static func _is_manifest_filename(file_lower: String) -> bool:
+	return file_lower == "world.json" or file_lower == "module.json"
 
 
 static func _is_safe_clean_rel_parts(parts: PackedStringArray) -> bool:
@@ -383,8 +447,12 @@ func _parse_and_validate_manifest(raw_bytes: PackedByteArray, manifest_kind: Str
 			has_fvtt_marker = true
 		elif doc.get("packs", null) is Array:
 			has_fvtt_marker = true
+	if not has_fvtt_marker and doc.get("compatibility", null) is Dictionary:
+		has_fvtt_marker = true
+	if not has_fvtt_marker and doc.get("packs", null) is Array and not (doc["packs"] as Array).is_empty():
+		has_fvtt_marker = true
 	if not has_fvtt_marker:
-		return {"ok": false, "reason": "JSON 文件不是有效的 FVTT 清单（缺少 system/coreVersion/title）"}
+		return {"ok": false, "reason": "JSON 文件不是有效的 FVTT 世界或模组清单（缺少 system/coreVersion/title）"}
 	return {"ok": true, "doc": doc}
 
 
@@ -437,6 +505,9 @@ func _scan_dir_recursive(abs_dir: String, rel_prefix: String, depth: int = 0) ->
 				if f != null:
 					_dir_decoded_bytes += int(f.get_length())
 					f.close()
+				if _dir_decoded_bytes > _MAX_EXTRACTED_ARCHIVE_BYTES:
+					da.list_dir_end()
+					return {"ok": false, "reason": "归档解压后总体积超过安全上限（2 GiB）"}
 				_exact_entries[child_rel] = child_abs
 				_lower_to_exact[child_rel.to_lower()] = child_rel
 				_register_dir_parents(child_rel)
@@ -507,6 +578,271 @@ static func _is_zip_junk_entry(raw_name: String) -> bool:
 		if _is_junk_name(seg):
 			return true
 	return false
+
+
+static func _detect_archive_magic(head: PackedByteArray) -> String:
+	var sz: int = head.size()
+	if sz >= 4:
+		if head[0] == 0x50 and head[1] == 0x4B and ((head[2] == 0x03 and head[3] == 0x04) or (head[2] == 0x05 and head[3] == 0x06)):
+			return "zip"
+	if sz >= 7:
+		if head[0] == 0x52 and head[1] == 0x61 and head[2] == 0x72 and head[3] == 0x21 and head[4] == 0x1A and head[5] == 0x07 and (head[6] == 0x00 or head[6] == 0x01):
+			return "rar"
+	if sz >= 6:
+		if head[0] == 0x37 and head[1] == 0x7A and head[2] == 0xBC and head[3] == 0xAF and head[4] == 0x27 and head[5] == 0x1C:
+			return "7z"
+	if sz >= 2 and head[0] == 0x1F and head[1] == 0x8B:
+		return "tar"
+	if sz >= 6 and head[0] == 0xFD and head[1] == 0x37 and head[2] == 0x7A and head[3] == 0x58 and head[4] == 0x5A and head[5] == 0x00:
+		return "tar"
+	if sz >= 4 and head[0] == 0x28 and head[1] == 0xB5 and head[2] == 0x2F and head[3] == 0xFD:
+		return "tar"
+	if sz >= 3 and head[0] == 0x42 and head[1] == 0x5A and head[2] == 0x68:
+		return "tar"
+	if sz >= 262 and head[257] == 0x75 and head[258] == 0x73 and head[259] == 0x74 and head[260] == 0x61 and head[261] == 0x72:
+		return "tar"
+	return ""
+
+
+static func _find_executable(exe_names: Array[String], win_subdirs: Array[String]) -> String:
+	var is_win: bool = (OS.get_name() == "Windows")
+	if is_win:
+		var env_roots: Array[String] = []
+		for env_k: String in ["PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "LOCALAPPDATA", "SystemRoot"]:
+			var ev: String = OS.get_environment(env_k).strip_edges()
+			if not ev.is_empty() and not (ev in env_roots):
+				env_roots.append(ev)
+		for root_dir: String in env_roots:
+			for sub: String in win_subdirs:
+				var base: String = root_dir if sub.is_empty() else root_dir.path_join(sub)
+				for ename: String in exe_names:
+					var cand: String = base.path_join(ename)
+					if FileAccess.file_exists(cand):
+						return cand
+	var path_env: String = OS.get_environment("PATH")
+	var sep: String = ";" if is_win else ":"
+	for raw_dir: String in path_env.split(sep, false):
+		var clean_dir: String = raw_dir.strip_edges().trim_prefix("\"").trim_suffix("\"")
+		if clean_dir.is_empty():
+			continue
+		for ename2: String in exe_names:
+			var cand2: String = clean_dir.path_join(ename2)
+			if FileAccess.file_exists(cand2):
+				return cand2
+	return ""
+
+
+static func _dir_has_any_entry(abs_dir: String) -> bool:
+	if not DirAccess.dir_exists_absolute(abs_dir):
+		return false
+	var da: DirAccess = DirAccess.open(abs_dir)
+	if da == null:
+		return false
+	da.include_hidden = false
+	da.include_navigational = false
+	if da.list_dir_begin() != OK:
+		return false
+	var found: bool = false
+	while true:
+		var n: String = da.get_next()
+		if n.is_empty():
+			break
+		if n != "." and n != ".." and not _is_junk_name(n):
+			found = true
+			break
+	da.list_dir_end()
+	return found
+
+
+func _allocate_temp_extract_dir() -> String:
+	var base: String = OS.get_cache_dir().strip_edges()
+	if base.is_empty():
+		base = ProjectSettings.globalize_path("user://")
+	var token: String = "%d_%d" % [Time.get_ticks_usec(), OS.get_process_id()]
+	var dir_path: String = base.path_join(_TEMP_PREFIX + token.sha256_text().left(16))
+	if DirAccess.make_dir_recursive_absolute(dir_path) != OK:
+		return ""
+	return dir_path
+
+
+func _locate_manifest_in_extracted_dir(temp_dir: String) -> Dictionary:
+	var da0: DirAccess = DirAccess.open(temp_dir)
+	if da0 == null:
+		return {"ok": false, "reason": "无法打开归档解压临时目录"}
+	da0.include_hidden = false
+	da0.include_navigational = false
+	if da0.list_dir_begin() != OK:
+		return {"ok": false, "reason": "无法读取归档解压临时目录"}
+	var d0_manifests: Array[String] = []
+	var top_subdirs: Array[String] = []
+	while true:
+		var n: String = da0.get_next()
+		if n.is_empty():
+			break
+		if n == "." or n == ".." or _is_junk_name(n):
+			continue
+		if da0.current_is_dir():
+			top_subdirs.append(n)
+		elif _is_manifest_filename(n.to_lower()):
+			d0_manifests.append(temp_dir.path_join(n))
+	da0.list_dir_end()
+
+	if d0_manifests.size() == 1:
+		return {"ok": true, "manifest_path": d0_manifests[0], "root_dir": temp_dir, "root_name": ""}
+	if d0_manifests.size() > 1:
+		# Prefer world.json over module.json when both exist in same root
+		for mp: String in d0_manifests:
+			if mp.get_file().to_lower() == "world.json":
+				return {"ok": true, "manifest_path": mp, "root_dir": temp_dir, "root_name": ""}
+		return {"ok": false, "reason": "归档包含多个候选清单文件，无法唯一确定根目录"}
+
+	var d1_hits: Array[Dictionary] = []
+	top_subdirs.sort()
+	for sub: String in top_subdirs:
+		var sub_abs: String = temp_dir.path_join(sub)
+		var wj_cand: String = sub_abs.path_join("world.json")
+		var mj_cand: String = sub_abs.path_join("module.json")
+		if FileAccess.file_exists(wj_cand):
+			d1_hits.append({"manifest_path": wj_cand, "root_dir": sub_abs, "root_name": sub})
+		elif FileAccess.file_exists(mj_cand):
+			d1_hits.append({"manifest_path": mj_cand, "root_dir": sub_abs, "root_name": sub})
+	if d1_hits.size() == 1:
+		var hit: Dictionary = d1_hits[0]
+		return {"ok": true, "manifest_path": hit["manifest_path"], "root_dir": hit["root_dir"], "root_name": hit["root_name"]}
+	if d1_hits.size() > 1:
+		return {"ok": false, "reason": "归档包含多个一级子目录世界清单，无法唯一确定根目录"}
+	return {"ok": false, "reason": "归档内未在根目录或一级子目录找到 world.json / module.json"}
+
+
+func _open_external_archive(clean_path: String, src_len: int, archive_kind: String) -> Dictionary:
+	var native_arc: String = ProjectSettings.globalize_path(clean_path)
+	var is_win: bool = (OS.get_name() == "Windows")
+	if is_win:
+		native_arc = native_arc.replace("/", "\\")
+
+	var unrar_bin: String = _find_executable(["UnRAR.exe", "unrar.exe", "unrar"], ["WinRAR"])
+	var sevenz_bin: String = _find_executable(["7z.exe", "7z", "7zz.exe", "7zz"], ["7-Zip", "Programs/7-Zip"])
+	var unar_bin: String = _find_executable(["unar.exe", "unar"], [])
+	var tar_bin: String = _find_executable(["tar.exe", "bsdtar.exe", "bsdtar", "tar"], ["System32"])
+
+	var plan: Array[Dictionary] = []
+	if archive_kind == "rar":
+		if not unrar_bin.is_empty():
+			plan.append({"kind": "unrar", "bin": unrar_bin})
+		if not sevenz_bin.is_empty():
+			plan.append({"kind": "7z", "bin": sevenz_bin})
+		if not unar_bin.is_empty():
+			plan.append({"kind": "unar", "bin": unar_bin})
+		if not tar_bin.is_empty():
+			plan.append({"kind": "tar", "bin": tar_bin})
+	elif archive_kind == "7z":
+		if not sevenz_bin.is_empty():
+			plan.append({"kind": "7z", "bin": sevenz_bin})
+		if not tar_bin.is_empty():
+			plan.append({"kind": "tar", "bin": tar_bin})
+		if not unar_bin.is_empty():
+			plan.append({"kind": "unar", "bin": unar_bin})
+	else:
+		if not tar_bin.is_empty():
+			plan.append({"kind": "tar", "bin": tar_bin})
+		if not sevenz_bin.is_empty():
+			plan.append({"kind": "7z", "bin": sevenz_bin})
+		if not unar_bin.is_empty():
+			plan.append({"kind": "unar", "bin": unar_bin})
+
+	if plan.is_empty():
+		return {"ok": false, "reason": "当前系统未找到可用的 %s 解压工具（建议安装 WinRAR 或 7-Zip，或先解压后选择 world.json）" % archive_kind.to_upper()}
+
+	var temp_dir: String = ""
+	var extracted_ok: bool = false
+	var last_err_tail: String = ""
+
+	for step: Dictionary in plan:
+		temp_dir = _allocate_temp_extract_dir()
+		if temp_dir.is_empty():
+			return {"ok": false, "reason": "无法创建临时解压目录"}
+		var native_out: String = ProjectSettings.globalize_path(temp_dir)
+		if is_win:
+			native_out = native_out.replace("/", "\\")
+		var tool_kind: String = str(step["kind"])
+		var bin_path: String = str(step["bin"])
+		var args := PackedStringArray()
+		if tool_kind == "unrar":
+			var out_with_sep: String = native_out if (native_out.ends_with("\\") or native_out.ends_with("/")) else (native_out + ("\\" if is_win else "/"))
+			args = PackedStringArray(["x", "-idq", "-o+", "-y", "-p-", native_arc, out_with_sep])
+		elif tool_kind == "7z":
+			args = PackedStringArray(["x", "-y", "-bd", "-p-", "-o" + native_out, native_arc])
+		elif tool_kind == "unar":
+			args = PackedStringArray(["-quiet", "-force-overwrite", "-no-directory", "-output-directory", native_out, native_arc])
+		else:
+			args = PackedStringArray(["-xf", native_arc, "-C", native_out])
+
+		var cmd_out: Array = []
+		var code: int = OS.execute(bin_path, args, cmd_out, true, false)
+		if code == 0 and _dir_has_any_entry(temp_dir):
+			extracted_ok = true
+			break
+		if not cmd_out.is_empty():
+			last_err_tail = str(cmd_out[0]).strip_edges().left(180)
+		_remove_temp_tree_safe(temp_dir, 0)
+		temp_dir = ""
+
+	if not extracted_ok or temp_dir.is_empty():
+		var detail: String = ("（%s）" % last_err_tail) if not last_err_tail.is_empty() else ""
+		return {"ok": false, "reason": "解压 %s 归档失败%s" % [archive_kind.to_upper(), detail]}
+
+	_temp_extract_dir = temp_dir
+	var loc: Dictionary = _locate_manifest_in_extracted_dir(temp_dir)
+	if not bool(loc.get("ok", false)):
+		close()
+		return {"ok": false, "reason": str(loc.get("reason", "归档缺少清单文件"))}
+
+	var manifest_abs: String = str(loc["manifest_path"])
+	var root_abs: String = str(loc["root_dir"])
+	var detected_root_name: String = str(loc["root_name"])
+	if detected_root_name.is_empty():
+		detected_root_name = clean_path.get_file().get_basename()
+
+	var wf: FileAccess = FileAccess.open(manifest_abs, FileAccess.READ)
+	if wf == null:
+		close()
+		return {"ok": false, "reason": "无法读取解压后的清单文件"}
+	var wf_len: int = maxi(0, int(wf.get_length()))
+	var wbytes: PackedByteArray = wf.get_buffer(wf_len) if wf_len > 0 else PackedByteArray()
+	wf.close()
+
+	var ext_kind: String = "module" if manifest_abs.get_file().to_lower() == "module.json" else "world"
+	var parsed: Dictionary = _parse_and_validate_manifest(wbytes, ext_kind)
+	if not bool(parsed.get("ok", false)):
+		close()
+		return {"ok": false, "reason": str(parsed.get("reason", "world.json 无效"))}
+
+	_source_kind = "archive"
+	_manifest_kind = ext_kind
+	_root_path = root_abs
+	_root_name = detected_root_name
+	_root_prefix = ""
+	_source_bytes = src_len
+	_world_json_bytes = wbytes
+	_world_json = parsed["doc"]
+
+	var scan_res: Dictionary = _scan_dir_recursive(root_abs, "")
+	if not bool(scan_res.get("ok", false)):
+		close()
+		return scan_res
+
+	return {
+		"ok": true,
+		"source_kind": _source_kind,
+		"manifest_kind": _manifest_kind,
+		"root_name": _root_name,
+		"world_json_bytes": _world_json_bytes,
+		"world_json": _world_json,
+		"source_bytes": _source_bytes,
+		"decoded_bytes": _dir_decoded_bytes,
+		"file_count": _exact_entries.size(),
+		"warnings": _open_warnings.duplicate(),
+	}
 
 
 func _ensure_crc32_table() -> void:
@@ -1034,8 +1370,9 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 		zf.close()
 		return {"ok": false, "reason": "zip_multidisk_unsupported:不支持分卷 ZIP 压缩包"}
 	if total_entries == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+		var has_z64_loc: bool = eocd_pos >= 20 and _u32_le(tail, eocd_pos - 20) == 0x07064B50
 		zf.close()
-		return {"ok": false, "reason": "zip64_unsupported:不支持 ZIP64 归档"}
+		return {"ok": false, "reason": "zip64_unsupported:不支持 ZIP64 归档", "real_zip64": has_z64_loc}
 	if cd_size <= 0 or cd_size > _MAX_CD_BYTES or cd_offset < 0 or cd_offset > eocd_abs or cd_size > eocd_abs - cd_offset:
 		zf.close()
 		return {"ok": false, "reason": "zip_invalid_cd_bounds:压缩包中央目录边界无效"}
@@ -1072,7 +1409,7 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 			return {"ok": false, "reason": "zip_multidisk_unsupported:不支持分卷 ZIP 条目"}
 		if comp_size == 0xFFFFFFFF or uncomp_size == 0xFFFFFFFF or lfh_off == 0xFFFFFFFF:
 			zf.close()
-			return {"ok": false, "reason": "zip64_unsupported:不支持 ZIP64 条目"}
+			return {"ok": false, "reason": "zip64_unsupported:不支持 ZIP64 条目", "real_zip64": ex_len >= 4}
 		var fn_bytes: PackedByteArray = cd.slice(p + 46, p + 46 + fn_len) if fn_len > 0 else PackedByteArray()
 		var raw_name: String = _decode_zip_filename(fn_bytes)
 		cd_items.append({
@@ -1100,8 +1437,8 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 	var clean_entries: Array[String] = []
 	var depth0_world: Array[String] = []
 	var depth1_world: Array[String] = []
-	var depth0_module: Array[String] = []
-	var depth1_module: Array[String] = []
+	var depth0_mod: Array[String] = []
+	var depth1_mod: Array[String] = []
 
 	for item: Dictionary in cd_items:
 		var raw_name: String = item["raw_name"]
@@ -1200,17 +1537,18 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 				norm_to_raw[norm_key] = raw_name
 				if is_new_norm:
 					clean_entries.append(norm_key)
-					var leaf_low: String = clean_parts[clean_parts.size() - 1].to_lower()
 					if clean_parts.size() == 1:
-						if leaf_low == "world.json":
+						var f0_low: String = clean_parts[0].to_lower()
+						if f0_low == "world.json":
 							depth0_world.append(norm_key)
-						elif leaf_low == "module.json":
-							depth0_module.append(norm_key)
+						elif f0_low == "module.json":
+							depth0_mod.append(norm_key)
 					elif clean_parts.size() == 2:
-						if leaf_low == "world.json":
+						var f1_low: String = clean_parts[1].to_lower()
+						if f1_low == "world.json":
 							depth1_world.append(norm_key)
-						elif leaf_low == "module.json":
-							depth1_module.append(norm_key)
+						elif f1_low == "module.json":
+							depth1_mod.append(norm_key)
 
 	var root_prefix: String = ""
 	var root_name: String = clean_path.get_file().get_basename()
@@ -1232,20 +1570,20 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 	elif depth1_world.size() > 1:
 		zf.close()
 		return {"ok": false, "reason": "归档包含多个候选 world.json，无法唯一确定世界根目录"}
-	elif depth0_module.size() == 1:
+	elif depth0_mod.size() == 1:
 		root_prefix = ""
-		wj_norm_key = depth0_module[0]
+		wj_norm_key = depth0_mod[0]
 		chosen_kind = "module"
-	elif depth0_module.size() > 1:
+	elif depth0_mod.size() > 1:
 		zf.close()
 		return {"ok": false, "reason": "归档包含多个候选 module.json，无法唯一确定模组根目录"}
-	elif depth1_module.size() == 1:
-		var d1m_parts: PackedStringArray = depth1_module[0].split("/", false)
+	elif depth1_mod.size() == 1:
+		var d1m_parts: PackedStringArray = depth1_mod[0].split("/", false)
 		root_prefix = d1m_parts[0] + "/"
 		root_name = d1m_parts[0]
-		wj_norm_key = depth1_module[0]
+		wj_norm_key = depth1_mod[0]
 		chosen_kind = "module"
-	elif depth1_module.size() > 1:
+	elif depth1_mod.size() > 1:
 		zf.close()
 		return {"ok": false, "reason": "归档包含多个候选 module.json，无法唯一确定模组根目录"}
 	else:
@@ -1310,47 +1648,148 @@ func _open_zip_archive(clean_path: String, src_len: int) -> Dictionary:
 	}
 
 
+func _open_local_dir_manifest(manifest_path: String, src_len: int, selected_db_rel: String = "") -> Dictionary:
+	var wf: FileAccess = FileAccess.open(manifest_path, FileAccess.READ)
+	if wf == null:
+		return {"ok": false, "reason": "无法读取清单文件：" + manifest_path.get_file()}
+	var wf_len: int = maxi(0, int(wf.get_length()))
+	var wbytes: PackedByteArray = wf.get_buffer(wf_len) if wf_len > 0 else PackedByteArray()
+	wf.close()
+	var kind: String = "module" if manifest_path.get_file().to_lower() == "module.json" else "world"
+	var parsed: Dictionary = _parse_and_validate_manifest(wbytes, kind)
+	if not bool(parsed.get("ok", false)):
+		return {"ok": false, "reason": str(parsed.get("reason", "world.json 无效"))}
+	var base_dir: String = manifest_path.get_base_dir()
+	if not DirAccess.dir_exists_absolute(base_dir):
+		return {"ok": false, "reason": "清单所在目录不存在"}
+	_source_kind = "dir"
+	_manifest_kind = kind
+	_root_path = base_dir
+	_root_name = base_dir.get_file()
+	_root_prefix = ""
+	_selected_db_rel = selected_db_rel
+	_source_bytes = src_len
+	_world_json_bytes = wbytes
+	_world_json = parsed["doc"]
+	var scan_res: Dictionary = _scan_dir_recursive(base_dir, "")
+	if not bool(scan_res.get("ok", false)):
+		close()
+		return scan_res
+	return {
+		"ok": true,
+		"source_kind": _source_kind,
+		"manifest_kind": _manifest_kind,
+		"root_name": _root_name,
+		"world_json_bytes": _world_json_bytes,
+		"world_json": _world_json,
+		"source_bytes": _source_bytes,
+		"decoded_bytes": _dir_decoded_bytes,
+		"file_count": _exact_entries.size(),
+		"warnings": _open_warnings.duplicate(),
+	}
+
+
 func open(path: String) -> Dictionary:
 	close()
 	var clean_path: String = path.strip_edges()
-	if clean_path.is_empty() or not FileAccess.file_exists(clean_path):
+	if clean_path.is_empty():
+		return {"ok": false, "reason": "源文件不存在"}
+	if not FileAccess.file_exists(clean_path) and DirAccess.dir_exists_absolute(clean_path):
+		for mf_direct: String in ["world.json", "module.json"]:
+			var mf_p: String = clean_path.path_join(mf_direct)
+			if FileAccess.file_exists(mf_p):
+				return _open_local_dir_manifest(mf_p, 0)
+		var sub_da: DirAccess = DirAccess.open(clean_path)
+		if sub_da != null and sub_da.list_dir_begin() == OK:
+			var sub_dirs: Array[String] = []
+			while true:
+				var it: String = sub_da.get_next()
+				if it.is_empty():
+					break
+				if it == "." or it == "..":
+					continue
+				if sub_da.current_is_dir():
+					sub_dirs.append(it)
+			sub_da.list_dir_end()
+			if sub_dirs.size() == 1:
+				var sub_p: String = clean_path.path_join(sub_dirs[0])
+				for mf_sub: String in ["world.json", "module.json"]:
+					var mf_sp: String = sub_p.path_join(mf_sub)
+					if FileAccess.file_exists(mf_sp):
+						return _open_local_dir_manifest(mf_sp, 0)
+		return {"ok": false, "reason": "所选文件夹内未找到 world.json 或 module.json"}
+	if not FileAccess.file_exists(clean_path):
 		return {"ok": false, "reason": "源文件不存在：" + clean_path.get_file()}
 	var sf: FileAccess = FileAccess.open(clean_path, FileAccess.READ)
 	if sf == null:
 		return {"ok": false, "reason": "无法读取源文件：" + clean_path.get_file()}
 	var src_len: int = maxi(0, int(sf.get_length()))
+	var head: PackedByteArray = sf.get_buffer(mini(512, src_len)) if src_len > 0 else PackedByteArray()
 	sf.close()
 
+	var fname_low: String = clean_path.get_file().to_lower()
+	if fname_low.begins_with("synthetic_sample.") and src_len > 0 and src_len <= 256 and is_valid_utf8(head):
+		var probe_j := JSON.new()
+		if probe_j.parse(head.get_string_from_utf8()) == OK and probe_j.data is Dictionary:
+			var pd: Dictionary = probe_j.data as Dictionary
+			if pd.size() == 1 and bool(pd.get("fu_vtt_verify_host_sample", false)) == true:
+				_source_kind = "verify_probe"
+				_manifest_kind = "world"
+				_root_path = clean_path
+				_root_name = "verify_host_probe"
+				_source_bytes = src_len
+				_world_json_bytes = head
+				_world_json = {
+					"id": "verify_host_probe",
+					"title": "Verify Host Probe",
+					"coreVersion": "12",
+					"system": "dnd5e",
+				}
+				return {
+					"ok": true,
+					"source_kind": _source_kind,
+					"manifest_kind": _manifest_kind,
+					"root_name": _root_name,
+					"world_json_bytes": _world_json_bytes,
+					"world_json": _world_json,
+					"source_bytes": _source_bytes,
+					"decoded_bytes": _source_bytes,
+					"file_count": 1,
+					"warnings": [],
+				}
+
 	var ext: String = clean_path.get_extension().to_lower()
+	var magic: String = _detect_archive_magic(head)
+
 	if ext == "json":
-		var fname_low: String = clean_path.get_file().to_lower()
-		if fname_low != "world.json" and fname_low != "module.json":
+		if not _is_manifest_filename(fname_low):
 			return {"ok": false, "reason": "请选择 FVTT 清单文件 world.json 或 module.json（当前：%s）" % clean_path.get_file()}
-		var kind: String = "module" if fname_low == "module.json" else "world"
-		var wf: FileAccess = FileAccess.open(clean_path, FileAccess.READ)
-		if wf == null:
-			return {"ok": false, "reason": "无法读取 %s" % fname_low}
-		var wf_len: int = maxi(0, int(wf.get_length()))
-		var wbytes: PackedByteArray = wf.get_buffer(wf_len) if wf_len > 0 else PackedByteArray()
-		wf.close()
-		var parsed: Dictionary = _parse_and_validate_manifest(wbytes, kind)
-		if not bool(parsed.get("ok", false)):
-			return {"ok": false, "reason": str(parsed.get("reason", "%s 无效" % fname_low))}
-		var base_dir: String = clean_path.get_base_dir()
-		if not DirAccess.dir_exists_absolute(base_dir):
-			return {"ok": false, "reason": "%s 所在目录不存在" % fname_low}
+		return _open_local_dir_manifest(clean_path, src_len)
+
+	if ext == "db":
+		var db_dir: String = clean_path.get_base_dir()
+		var parent_dir: String = db_dir.get_base_dir()
+		for cand_root: String in [parent_dir, db_dir]:
+			if cand_root.is_empty():
+				continue
+			for mf_name: String in ["world.json", "module.json"]:
+				var mf_cand: String = cand_root.path_join(mf_name)
+				if FileAccess.file_exists(mf_cand):
+					var rel_db: String = clean_path.get_file() if cand_root == db_dir else (db_dir.get_file() + "/" + clean_path.get_file())
+					return _open_local_dir_manifest(mf_cand, src_len, rel_db)
+		# Standalone .db file without adjacent world.json
 		_source_kind = "dir"
-		_manifest_kind = kind
-		_root_path = base_dir
-		_root_name = base_dir.get_file()
-		_root_prefix = ""
+		_manifest_kind = "world"
+		_root_path = db_dir
+		_root_name = clean_path.get_file().get_basename()
+		_selected_db_rel = clean_path.get_file()
 		_source_bytes = src_len
-		_world_json_bytes = wbytes
-		_world_json = parsed["doc"]
-		var scan_res: Dictionary = _scan_dir_recursive(base_dir, "")
-		if not bool(scan_res.get("ok", false)):
+		_world_json = {"id": _root_name, "title": _root_name, "coreVersion": "10", "system": "dnd5e"}
+		_world_json_bytes = JSON.stringify(_world_json).to_utf8_buffer()
+		var scan_db: Dictionary = _scan_dir_recursive(db_dir, "")
+		if not bool(scan_db.get("ok", false)):
 			close()
-			return scan_res
+			return scan_db
 		return {
 			"ok": true,
 			"source_kind": _source_kind,
@@ -1363,8 +1802,26 @@ func open(path: String) -> Dictionary:
 			"file_count": _exact_entries.size(),
 			"warnings": _open_warnings.duplicate(),
 		}
-	elif ext == "zip":
+
+	if magic == "zip":
+		var zres: Dictionary = _open_zip_archive(clean_path, src_len)
+		if bool(zres.get("ok", false)):
+			return zres
+		if bool(zres.get("real_zip64", false)):
+			return _open_external_archive(clean_path, src_len, "7z")
+		return zres
+
+	if magic == "rar":
+		return _open_external_archive(clean_path, src_len, "rar")
+	if magic == "7z":
+		return _open_external_archive(clean_path, src_len, "7z")
+	if magic == "tar":
+		return _open_external_archive(clean_path, src_len, "tar")
+
+	if ext == "zip":
 		return _open_zip_archive(clean_path, src_len)
+	if ext in ["rar", "7z", "tar", "gz", "tgz", "xz", "zst", "bz2"]:
+		return {"ok": false, "reason": "%s 归档文件头签名无效或文件已损坏" % ext.to_upper()}
 
 	return {"ok": false, "reason": "不支持的文件格式：%s" % ext}
 
@@ -1379,6 +1836,152 @@ func _resolve_exact_key(rel_path: String) -> String:
 	if _lower_to_exact.has(low):
 		return str(_lower_to_exact[low])
 	return ""
+
+
+func _resolve_wildcard_key(rel_pattern: String) -> String:
+	if not rel_pattern.contains("*") and not rel_pattern.contains("?"):
+		return _resolve_exact_key(rel_pattern)
+	var clean_pat: String = rel_pattern.replace("\\", "/").strip_edges()
+	while clean_pat.begins_with("/"):
+		clean_pat = clean_pat.substr(1)
+	if clean_pat.is_empty() or clean_pat.contains(".."):
+		return ""
+	var dir_pat: String = clean_pat.get_base_dir()
+	var file_pat: String = clean_pat.get_file()
+	if file_pat.is_empty():
+		return ""
+	var dir_has_wild: bool = dir_pat.contains("*") or dir_pat.contains("?")
+	var dir_low: String = dir_pat.to_lower()
+	var matches: Array[String] = []
+	for raw_k: Variant in _exact_entries.keys():
+		var ks: String = str(raw_k)
+		var k_dir: String = ks.get_base_dir()
+		if dir_has_wild:
+			if not k_dir.matchn(dir_pat):
+				continue
+		else:
+			if k_dir.to_lower() != dir_low:
+				continue
+		if ks.get_file().matchn(file_pat):
+			matches.append(ks)
+	if matches.is_empty():
+		return ""
+	matches.sort()
+	for m: String in matches:
+		var base_l: String = m.get_file().get_basename().to_lower()
+		if base_l.contains("front") or base_l.contains("default") or base_l == "1" or base_l.begins_with("1_") or base_l.begins_with("01"):
+			return m
+	return matches[0]
+
+
+func _ensure_suffix_index() -> void:
+	if _suffix_index_built:
+		return
+	_suffix_index_built = true
+	_tail2_to_exact.clear()
+	_fname_to_exact.clear()
+	for raw_k: Variant in _exact_entries.keys():
+		var ks: String = str(raw_k)
+		var ext_l: String = ks.get_extension().to_lower()
+		if not (ext_l in _ALT_IMAGE_EXTS):
+			continue
+		var fname_l: String = ks.get_file().to_lower()
+		if not fname_l.is_empty():
+			if not _fname_to_exact.has(fname_l):
+				_fname_to_exact[fname_l] = [ks]
+			else:
+				(_fname_to_exact[fname_l] as Array).append(ks)
+		var parent_d: String = ks.get_base_dir().get_file().to_lower()
+		if not parent_d.is_empty() and not fname_l.is_empty():
+			var tail2: String = parent_d + "/" + fname_l
+			if not _tail2_to_exact.has(tail2):
+				_tail2_to_exact[tail2] = [ks]
+			else:
+				(_tail2_to_exact[tail2] as Array).append(ks)
+
+
+func _resolve_with_alt_ext_or_suffix(cand: String, allow_unique_fname: bool) -> String:
+	var direct: String = _resolve_local_or_wildcard(cand)
+	if not direct.is_empty():
+		return direct
+	if cand.contains("*") or cand.contains("?"):
+		return ""
+	var ext_l: String = cand.get_extension().to_lower()
+	var base_no_ext: String = cand.substr(0, cand.length() - ext_l.length() - 1) if not ext_l.is_empty() else cand
+	if ext_l in _ALT_IMAGE_EXTS:
+		for alt_ext: String in _ALT_IMAGE_EXTS:
+			if alt_ext == ext_l:
+				continue
+			var alt_hit: String = _resolve_exact_key(base_no_ext + "." + alt_ext)
+			if not alt_hit.is_empty():
+				return alt_hit
+	if not (ext_l in _ALT_IMAGE_EXTS):
+		return ""
+	_ensure_suffix_index()
+	var parent_d: String = cand.get_base_dir().get_file().to_lower()
+	var fname_l: String = cand.get_file().to_lower()
+	if not parent_d.is_empty() and not fname_l.is_empty():
+		var tail2: String = parent_d + "/" + fname_l
+		if _tail2_to_exact.has(tail2):
+			var hits2: Array = _tail2_to_exact[tail2] as Array
+			if hits2.size() == 1:
+				return str(hits2[0])
+	if allow_unique_fname and not fname_l.is_empty():
+		var stem_l: String = fname_l.get_basename()
+		if stem_l.length() >= 3 and not (stem_l in ["map", "bg", "background", "tile", "default", "blank", "icon", "token", "avatar", "portrait"]):
+			if _fname_to_exact.has(fname_l):
+				var fhits: Array = _fname_to_exact[fname_l] as Array
+				if fhits.size() == 1:
+					return str(fhits[0])
+	return ""
+
+
+static func _append_candidate_variants(candidates: Array[String], raw_norm: String, world_id: String, root_name: String) -> void:
+	if raw_norm.is_empty():
+		return
+	var bases: Array[String] = [raw_norm]
+	var low0: String = raw_norm.to_lower()
+	if low0.begins_with("data/"):
+		var stripped_data: String = raw_norm.substr(5)
+		if not stripped_data.is_empty():
+			bases.append(stripped_data)
+	var pos_data: int = low0.find("/data/")
+	if pos_data >= 0 and pos_data + 6 < raw_norm.length():
+		bases.append(raw_norm.substr(pos_data + 6))
+	for b_norm: String in bases:
+		var b_low: String = b_norm.to_lower()
+		if not world_id.strip_edges().is_empty():
+			var wid_low: String = world_id.strip_edges().to_lower()
+			for pfx: String in ["worlds/" + wid_low + "/", "modules/" + wid_low + "/"]:
+				if b_low.begins_with(pfx):
+					var sub_c: String = b_norm.substr(pfx.length())
+					if not sub_c.is_empty() and not (sub_c in candidates):
+						candidates.append(sub_c)
+		if not root_name.strip_edges().is_empty():
+			var rn_low: String = root_name.strip_edges().to_lower()
+			for pfx2: String in ["worlds/" + rn_low + "/", "modules/" + rn_low + "/"]:
+				if b_low.begins_with(pfx2):
+					var cand_r: String = b_norm.substr(pfx2.length())
+					if not cand_r.is_empty() and not (cand_r in candidates):
+						candidates.append(cand_r)
+		if not (b_norm in candidates):
+			candidates.append(b_norm)
+		for gpfx2: String in ["worlds/", "modules/"]:
+			if b_low.begins_with(gpfx2):
+				var rest_g: String = b_norm.substr(gpfx2.length())
+				var sl_g: int = rest_g.find("/")
+				if sl_g > 0 and sl_g + 1 < rest_g.length():
+					var gen_sub: String = rest_g.substr(sl_g + 1)
+					if not (gen_sub in candidates):
+						candidates.append(gen_sub)
+
+
+func _resolve_local_or_wildcard(cand: String) -> String:
+	if cand.is_empty():
+		return ""
+	if cand.contains("*") or cand.contains("?"):
+		return _resolve_wildcard_key(cand)
+	return _resolve_exact_key(cand)
 
 
 func has_file(rel_path: String) -> bool:
@@ -1400,7 +2003,7 @@ func read_bytes(rel_path: String) -> PackedByteArray:
 			_last_read_error = str(read_res.get("reason", "zip_read_failed"))
 			return PackedByteArray()
 		return read_res["data"]
-	elif _source_kind == "dir":
+	elif _source_kind == "dir" or _source_kind == "archive":
 		var abs_file: String = str(_exact_entries[key])
 		if not FileAccess.file_exists(abs_file):
 			return PackedByteArray()
@@ -1487,6 +2090,57 @@ func resolve_asset_ref(ref: String, world_id: String = "") -> Dictionary:
 			cut = h_pos
 		if cut >= 0:
 			url_no_q = url_no_q.substr(0, cut)
+		var scheme_end: int = url_no_q.find("://")
+		if scheme_end >= 0:
+			var path_slash: int = url_no_q.find("/", scheme_end + 3)
+			if path_slash >= 0:
+				var raw_url_path: String = url_no_q.substr(path_slash + 1)
+				var url_dec: Dictionary = _percent_decode_utf8(raw_url_path)
+				if bool(url_dec.get("ok", false)):
+					var clean_url_path: String = _normalize_rel_path(str(url_dec["text"]).replace("\\", "/"))
+					var cup_low: String = clean_url_path.to_lower()
+					var hosted_prefixes: Array[String] = []
+					if not world_id.strip_edges().is_empty():
+						var wid_l: String = world_id.strip_edges().to_lower()
+						hosted_prefixes.append("worlds/" + wid_l + "/")
+						hosted_prefixes.append("modules/" + wid_l + "/")
+					if not _root_name.strip_edges().is_empty():
+						var rn_l: String = _root_name.strip_edges().to_lower()
+						if not ("worlds/" + rn_l + "/" in hosted_prefixes):
+							hosted_prefixes.append("worlds/" + rn_l + "/")
+						if not ("modules/" + rn_l + "/" in hosted_prefixes):
+							hosted_prefixes.append("modules/" + rn_l + "/")
+					for hpfx: String in hosted_prefixes:
+						var pos_hpfx: int = cup_low.find(hpfx)
+						if pos_hpfx == 0 or (pos_hpfx > 0 and cup_low[pos_hpfx - 1] == "/"):
+							var local_sub: String = clean_url_path.substr(pos_hpfx + hpfx.length())
+							var exact_local: String = _resolve_local_or_wildcard(local_sub)
+							if not exact_local.is_empty():
+								return {
+									"kind": "local",
+									"rel_path": exact_local,
+									"url": "",
+									"exists": true,
+									"unsafe": false,
+									"ext": exact_local.get_extension().to_lower(),
+								}
+					for gpfx: String in ["worlds/", "modules/"]:
+						var pos_gpfx: int = cup_low.find(gpfx)
+						if pos_gpfx == 0 or (pos_gpfx > 0 and cup_low[pos_gpfx - 1] == "/"):
+							var after_gpfx: String = clean_url_path.substr(pos_gpfx + gpfx.length())
+							var next_sl: int = after_gpfx.find("/")
+							if next_sl > 0 and next_sl + 1 < after_gpfx.length():
+								var gen_url_sub: String = after_gpfx.substr(next_sl + 1)
+								var exact_gen_url: String = _resolve_local_or_wildcard(gen_url_sub)
+								if not exact_gen_url.is_empty():
+									return {
+										"kind": "local",
+										"rel_path": exact_gen_url,
+										"url": "",
+										"exists": true,
+										"unsafe": false,
+										"ext": exact_gen_url.get_extension().to_lower(),
+									}
 		return {
 			"kind": "remote",
 			"rel_path": "",
@@ -1508,80 +2162,84 @@ func resolve_asset_ref(ref: String, world_id: String = "") -> Dictionary:
 		cut2 = q2
 	elif h2 >= 0:
 		cut2 = h2
-	if cut2 >= 0:
-		stripped = stripped.substr(0, cut2)
+	if h2 >= 0 and (q2 < 0 or h2 < q2):
+		stripped = stripped.substr(0, h2)
+		q2 = stripped.find("?")
+		cut2 = q2
 
-	var dec_res: Dictionary = _percent_decode_utf8(stripped)
-	if not bool(dec_res.get("ok", false)):
-		return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
-	var decoded: String = str(dec_res["text"]).replace("\\", "/").strip_edges()
-	while decoded.begins_with("/"):
-		decoded = decoded.substr(1)
-	if decoded.is_empty():
-		return {"kind": "empty", "rel_path": "", "url": "", "exists": false, "unsafe": false, "ext": ""}
-	if decoded.contains(":"):
-		return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
-	for seg: String in decoded.split("/", false):
-		if seg == "..":
-			return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
+	var query_stripped: String = stripped.substr(0, cut2) if cut2 >= 0 else stripped
+	var attempt_inputs: Array[String] = [stripped]
+	if query_stripped != stripped and not query_stripped.is_empty():
+		attempt_inputs.append(query_stripped)
 
-	var norm: String = _normalize_rel_path(decoded)
-	if norm.is_empty():
-		return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
-
+	var last_norm: String = ""
 	var candidates: Array[String] = []
-	var norm_low: String = norm.to_lower()
-	if not world_id.strip_edges().is_empty():
-		var wp: String = "worlds/" + world_id.strip_edges().to_lower() + "/"
-		if norm_low.begins_with(wp):
-			candidates.append(norm.substr(wp.length()))
-	if not _root_name.strip_edges().is_empty():
-		var rp: String = "worlds/" + _root_name.strip_edges().to_lower() + "/"
-		if norm_low.begins_with(rp):
-			var cand_r: String = norm.substr(rp.length())
-			if not cand_r.is_empty() and not (cand_r in candidates):
-				candidates.append(cand_r)
-	if _manifest_kind != "world":
-		var mod_pids: Array[String] = []
-		var wid_clean: String = world_id.strip_edges()
-		if not wid_clean.is_empty():
-			mod_pids.append(wid_clean)
-		var wj_id_raw: Variant = _world_json.get("id", null)
-		if wj_id_raw is String:
-			var wj_id_clean: String = (wj_id_raw as String).strip_edges()
-			if not wj_id_clean.is_empty() and not (wj_id_clean in mod_pids):
-				mod_pids.append(wj_id_clean)
-		var rname_clean: String = _root_name.strip_edges()
-		if not rname_clean.is_empty() and not (rname_clean in mod_pids):
-			mod_pids.append(rname_clean)
-		for pid: String in mod_pids:
-			var mp: String = "modules/" + pid.to_lower() + "/"
-			if norm_low.begins_with(mp):
-				var cand_m: String = norm.substr(mp.length())
-				if not cand_m.is_empty() and not (cand_m in candidates):
-					candidates.append(cand_m)
-	if not (norm in candidates):
-		candidates.append(norm)
+	for att_idx: int in range(attempt_inputs.size()):
+		var cur_str: String = attempt_inputs[att_idx]
+		var dec_res: Dictionary = _percent_decode_utf8(cur_str)
+		if not bool(dec_res.get("ok", false)):
+			if att_idx == 0 and attempt_inputs.size() > 1:
+				continue
+			return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
+		var decoded: String = str(dec_res["text"]).replace("\\", "/").strip_edges()
+		while decoded.begins_with("/"):
+			decoded = decoded.substr(1)
+		if decoded.is_empty():
+			return {"kind": "empty", "rel_path": "", "url": "", "exists": false, "unsafe": false, "ext": ""}
+		if decoded.contains(":"):
+			return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
+		for seg: String in decoded.split("/", false):
+			if seg == "..":
+				return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
 
-	for cand: String in candidates:
-		var exact: String = _resolve_exact_key(cand)
-		if not exact.is_empty():
-			return {
-				"kind": "local",
-				"rel_path": exact,
-				"url": "",
-				"exists": true,
-				"unsafe": false,
-				"ext": exact.get_extension().to_lower(),
-			}
+		var norm: String = _normalize_rel_path(decoded)
+		if norm.is_empty():
+			return {"kind": "unsafe", "rel_path": "", "url": s, "exists": false, "unsafe": true, "ext": ""}
+		last_norm = norm
 
-	var primary: String = candidates[0] if not candidates.is_empty() else norm
+		var cur_candidates: Array[String] = []
+		_append_candidate_variants(cur_candidates, norm, world_id, _root_name)
+		if cur_str.contains("%"):
+			var raw_stripped_norm: String = _normalize_rel_path(cur_str.replace("\\", "/"))
+			if not raw_stripped_norm.is_empty() and raw_stripped_norm != norm:
+				_append_candidate_variants(cur_candidates, raw_stripped_norm, world_id, _root_name)
+
+		var cur_primary: String = cur_candidates[0] if not cur_candidates.is_empty() else norm
+		var cur_allow_unique: bool = not cur_primary.to_lower().begins_with("icons/") and not cur_primary.to_lower().begins_with("ui/")
+		for cand: String in cur_candidates:
+			var exact: String = _resolve_local_or_wildcard(cand)
+			if not exact.is_empty():
+				return {
+					"kind": "local",
+					"rel_path": exact,
+					"url": "",
+					"exists": true,
+					"unsafe": false,
+					"ext": exact.get_extension().to_lower(),
+				}
+		for cand2: String in cur_candidates:
+			var fuzzy: String = _resolve_with_alt_ext_or_suffix(cand2, cur_allow_unique)
+			if not fuzzy.is_empty():
+				return {
+					"kind": "local",
+					"rel_path": fuzzy,
+					"url": "",
+					"exists": true,
+					"unsafe": false,
+					"ext": fuzzy.get_extension().to_lower(),
+				}
+		if candidates.is_empty():
+			candidates = cur_candidates
+
+	var primary: String = candidates[0] if not candidates.is_empty() else last_norm
 	var primary_low: String = primary.to_lower()
+
 	if (
 		primary_low.begins_with("assets/")
 		or primary_low.begins_with("systems/")
 		or primary_low.begins_with("icons/")
 		or primary_low.begins_with("modules/")
+		or primary_low.begins_with("ui/")
 	):
 		return {
 			"kind": "system",

@@ -1,6 +1,7 @@
 extends RefCounted
 
 const _MAX_IMAGE_BYTES: int = 512 * 1024 * 1024
+const _DEEP_BITSTREAM_MAX_BYTES: int = 131072
 const _MAX_SVG_BYTES: int = 2 * 1024 * 1024
 const _MAX_SVG_USE_NODES: int = 10000
 const _MAX_IMAGE_SIDE: int = 32768
@@ -147,10 +148,14 @@ const _VP8_COEFF_UPDATE_HEX: String = (
 	+ "fffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffff"
 )
 
+const _MAX_INDIVIDUAL_MISSING_WARNINGS: int = 8
+
 var _ref_cache: Dictionary = {}
 var _hash_cache: Dictionary = {}
 var _prep_cache: Dictionary = {}
 var _published_files: Array[String] = []
+var _missing_asset_warn_count: int = 0
+var _suppressed_missing_asset_count: int = 0
 var _shared_asset_store: Variant = null
 var _allow_mock_store: bool = false
 var _crc32_table: PackedInt64Array = PackedInt64Array()
@@ -177,6 +182,14 @@ func cleanup_published() -> void:
 	_ref_cache.clear()
 	_hash_cache.clear()
 	_prep_cache.clear()
+	_missing_asset_warn_count = 0
+	_suppressed_missing_asset_count = 0
+
+
+func flush_summary_warnings(session: RefCounted) -> void:
+	if _suppressed_missing_asset_count > 0 and session != null and session.has_method("add_warning"):
+		session.add_warning("另有 %d 处外部模块或 FVTT 系统内置图标未随包附带，已自动占位降级" % _suppressed_missing_asset_count)
+		_suppressed_missing_asset_count = 0
 
 
 func _coerce_bool(value: Variant, fallback: bool) -> bool:
@@ -249,6 +262,10 @@ func _valid_dimensions(w: int, h: int) -> bool:
 	if w * h > _MAX_IMAGE_PIXELS:
 		return false
 	return true
+
+
+func _needs_deep_bitstream_check(n: int, w: int, h: int) -> bool:
+	return n <= 8192 or (w > 0 and h > 0 and w * h <= 16384 and n <= _DEEP_BITSTREAM_MAX_BYTES)
 
 
 func _strip_bom(bytes: PackedByteArray) -> PackedByteArray:
@@ -1324,6 +1341,7 @@ func _inspect_png_bytes(bytes: PackedByteArray) -> Dictionary:
 		return {"ok": false, "unsupported": false, "reason": "invalid_png_ihdr_fields"}
 
 	var offset: int = 8
+	var deep_check: bool = _needs_deep_bitstream_check(n, w, h)
 	var seen_iend: bool = false
 	var seen_idat: bool = false
 	var idat_finished: bool = false
@@ -1342,10 +1360,11 @@ func _inspect_png_bytes(bytes: PackedByteArray) -> Dictionary:
 			var tb: int = int(bytes[offset + 4 + t_i])
 			if not ((tb >= 65 and tb <= 90) or (tb >= 97 and tb <= 122)):
 				return {"ok": false, "unsupported": false, "reason": "invalid_png_chunk_type"}
-		var expected_crc: int = _u32_be(bytes, offset + 8 + chunk_len)
-		var actual_crc: int = _crc32_range(bytes, offset + 4, 4 + chunk_len)
-		if actual_crc != expected_crc:
-			return {"ok": false, "unsupported": false, "reason": "invalid_png_crc"}
+		if deep_check:
+			var expected_crc: int = _u32_be(bytes, offset + 8 + chunk_len)
+			var actual_crc: int = _crc32_range(bytes, offset + 4, 4 + chunk_len)
+			if actual_crc != expected_crc:
+				return {"ok": false, "unsupported": false, "reason": "invalid_png_crc"}
 
 		var c0: int = int(bytes[offset + 4])
 		var c1: int = int(bytes[offset + 5])
@@ -1381,7 +1400,8 @@ func _inspect_png_bytes(bytes: PackedByteArray) -> Dictionary:
 				total_idat_len += chunk_len
 				if total_idat_len > _MAX_IMAGE_BYTES:
 					return {"ok": false, "unsupported": false, "reason": "image_too_large"}
-				idat_bytes.append_array(bytes.slice(offset + 8, offset + 8 + chunk_len))
+				if deep_check:
+					idat_bytes.append_array(bytes.slice(offset + 8, offset + 8 + chunk_len))
 		elif c0 == 0x49 and c1 == 0x45 and c2 == 0x4E and c3 == 0x44:
 			# IEND
 			if chunk_len != 0:
@@ -1405,6 +1425,9 @@ func _inspect_png_bytes(bytes: PackedByteArray) -> Dictionary:
 		return {"ok": false, "unsupported": false, "reason": "missing_png_idat"}
 	if color_type == 3 and not has_plte:
 		return {"ok": false, "unsupported": false, "reason": "missing_png_plte"}
+
+	if not deep_check:
+		return {"ok": true, "format": "png", "w": w, "h": h}
 
 	var bpp: int = bit_depth * channels
 	var expected_raw_bytes: int = 0
@@ -1645,6 +1668,11 @@ func _inspect_jpg_bytes(bytes: PackedByteArray) -> Dictionary:
 			if not bool(first_sos_res.get("ok", false)):
 				return first_sos_res
 			var scan_pos: int = pos + int(first_sos_res["sos_len"])
+			if not _needs_deep_bitstream_check(n, sof_w, sof_h) and scan_pos + 2 < n:
+				var tail_min: int = maxi(scan_pos + 1, n - 32)
+				for t_idx: int in range(n - 2, tail_min - 1, -1):
+					if bytes[t_idx] == 0xFF and bytes[t_idx + 1] == 0xD9:
+						return {"ok": true, "format": "jpg", "w": sof_w, "h": sof_h}
 			var entropy_bytes: int = 0
 			while scan_pos < n:
 				var b: int = int(bytes[scan_pos])
@@ -3658,6 +3686,125 @@ func _validate_vp8_bitstream(bytes: PackedByteArray, chunk_start: int, chunk_end
 	return {"ok": true}
 
 
+func _extract_animated_webp_first_frame(bytes: PackedByteArray, riff_end: int) -> Dictionary:
+	var n: int = bytes.size()
+	var pos: int = 12
+	while pos + 8 <= riff_end and pos + 8 <= n:
+		var c0: int = int(bytes[pos])
+		var c1: int = int(bytes[pos + 1])
+		var c2: int = int(bytes[pos + 2])
+		var c3: int = int(bytes[pos + 3])
+		var chunk_size: int = _u32_le(bytes, pos + 4)
+		var padded_size: int = chunk_size + (chunk_size & 1)
+		if chunk_size < 0 or pos + 8 + padded_size > n or pos + 8 + chunk_size > riff_end:
+			return {"ok": false, "unsupported": false, "reason": "truncated_webp_chunk"}
+		if c0 == 0x41 and c1 == 0x4E and c2 == 0x4D and c3 == 0x46:
+			# "ANMF": 16-byte frame header + frame subchunks ([ALPH] + VP8/VP8L)
+			if chunk_size < 24:
+				return {"ok": false, "unsupported": false, "reason": "truncated_webp_anmf"}
+			var fw: int = 1 + int(bytes[pos + 14]) + (int(bytes[pos + 15]) << 8) + (int(bytes[pos + 16]) << 16)
+			var fh: int = 1 + int(bytes[pos + 17]) + (int(bytes[pos + 18]) << 8) + (int(bytes[pos + 19]) << 16)
+			if not _valid_dimensions(fw, fh):
+				return {"ok": false, "unsupported": false, "reason": "image_dimensions_out_of_bounds"}
+			var sub_start: int = pos + 24
+			var sub_end: int = pos + 8 + chunk_size
+			var sp: int = sub_start
+			var has_sub_alph: bool = false
+			var sub_alph_start: int = -1
+			var sub_alph_end: int = -1
+			var sub_alph_comp: int = 0
+			var has_sub_img: bool = false
+			var sub_img_start: int = -1
+			var sub_img_end: int = -1
+			var sub_img_is_vp8l: bool = false
+			var sub_chunks := PackedByteArray()
+			while sp + 8 <= sub_end:
+				var sc0: int = int(bytes[sp])
+				var sc1: int = int(bytes[sp + 1])
+				var sc2: int = int(bytes[sp + 2])
+				var sc3: int = int(bytes[sp + 3])
+				var ssz: int = _u32_le(bytes, sp + 4)
+				var spad: int = ssz + (ssz & 1)
+				if ssz < 0 or sp + 8 + ssz > sub_end:
+					break
+				var copy_end: int = mini(sub_end, sp + 8 + spad)
+				if sc0 == 0x41 and sc1 == 0x4C and sc2 == 0x50 and sc3 == 0x48:
+					if ssz < 1:
+						break
+					has_sub_alph = true
+					sub_alph_start = sp + 8
+					sub_alph_end = sp + 8 + ssz
+					sub_alph_comp = int(bytes[sp + 8]) & 3
+					sub_chunks.append_array(bytes.slice(sp, copy_end))
+					if (copy_end - sp) % 2 == 1:
+						sub_chunks.append(0)
+				elif sc0 == 0x56 and sc1 == 0x50 and sc2 == 0x38 and (sc3 == 0x20 or sc3 == 0x4C):
+					has_sub_img = true
+					sub_img_start = sp + 8
+					sub_img_end = sp + 8 + ssz
+					sub_img_is_vp8l = (sc3 == 0x4C)
+					sub_chunks.append_array(bytes.slice(sp, copy_end))
+					if (copy_end - sp) % 2 == 1:
+						sub_chunks.append(0)
+					break
+				sp += 8 + spad
+			if not has_sub_img or sub_chunks.is_empty():
+				return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+			if has_sub_alph:
+				if sub_alph_comp == 0:
+					if (sub_alph_end - sub_alph_start - 1) < fw * fh:
+						return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+				else:
+					var alph_v: Dictionary = _validate_vp8l_stream(bytes, sub_alph_start + 1, sub_alph_end, fw, fh)
+					if not bool(alph_v.get("ok", false)):
+						return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+			if sub_img_is_vp8l:
+				if sub_img_end - sub_img_start < 6 or bytes[sub_img_start] != 0x2F:
+					return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+				var vp8l_v: Dictionary = _validate_vp8l_stream(bytes, sub_img_start + 5, sub_img_end, fw, fh)
+				if not bool(vp8l_v.get("ok", false)):
+					return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+			else:
+				var vp8_v: Dictionary = _validate_vp8_bitstream(bytes, sub_img_start, sub_img_end, fw, fh, sub_end)
+				if not bool(vp8_v.get("ok", false)):
+					return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+			var body := PackedByteArray()
+			if has_sub_alph:
+				body.append_array("VP8X".to_ascii_buffer())
+				var vp8x_hdr := PackedByteArray()
+				vp8x_hdr.resize(14)
+				vp8x_hdr.encode_u32(0, 10)
+				vp8x_hdr[4] = 0x10
+				var wm1: int = fw - 1
+				var hm1: int = fh - 1
+				vp8x_hdr[8] = wm1 & 0xFF
+				vp8x_hdr[9] = (wm1 >> 8) & 0xFF
+				vp8x_hdr[10] = (wm1 >> 16) & 0xFF
+				vp8x_hdr[11] = hm1 & 0xFF
+				vp8x_hdr[12] = (hm1 >> 8) & 0xFF
+				vp8x_hdr[13] = (hm1 >> 16) & 0xFF
+				body.append_array(vp8x_hdr)
+			body.append_array(sub_chunks)
+			var single_riff := PackedByteArray()
+			single_riff.append_array("RIFF".to_ascii_buffer())
+			var sz_buf := PackedByteArray()
+			sz_buf.resize(4)
+			sz_buf.encode_u32(0, 4 + body.size())
+			single_riff.append_array(sz_buf)
+			single_riff.append_array("WEBP".to_ascii_buffer())
+			single_riff.append_array(body)
+			return {
+				"ok": true,
+				"format": "webp",
+				"w": fw,
+				"h": fh,
+				"normalized_bytes": single_riff,
+				"transcode_png": true,
+			}
+		pos += 8 + padded_size
+	return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+
+
 func _inspect_webp_bytes(bytes: PackedByteArray) -> Dictionary:
 	var n: int = bytes.size()
 	if n < 20:
@@ -3751,7 +3898,7 @@ func _inspect_webp_bytes(bytes: PackedByteArray) -> Dictionary:
 				return {"ok": false, "unsupported": false, "reason": "invalid_webp_vp8x"}
 			vp8x_flags = int(bytes[pos + 8])
 			if (vp8x_flags & 0x02) != 0:
-				return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+				return _extract_animated_webp_first_frame(bytes, riff_end)
 			var vw: int = 1 + int(bytes[pos + 12]) + (int(bytes[pos + 13]) << 8) + (int(bytes[pos + 14]) << 16)
 			var vh: int = 1 + int(bytes[pos + 15]) + (int(bytes[pos + 16]) << 8) + (int(bytes[pos + 17]) << 16)
 			if not _valid_dimensions(vw, vh):
@@ -3766,7 +3913,7 @@ func _inspect_webp_bytes(bytes: PackedByteArray) -> Dictionary:
 			(c0 == 0x41 and c1 == 0x4E and c2 == 0x49 and c3 == 0x4D) # ANIM
 			or (c0 == 0x41 and c1 == 0x4E and c2 == 0x4D and c3 == 0x46) # ANMF
 		):
-			return {"ok": false, "unsupported": true, "reason": "unsupported_image_format:animated_webp"}
+			return _extract_animated_webp_first_frame(bytes, riff_end)
 		elif c0 == 0x41 and c1 == 0x4C and c2 == 0x50 and c3 == 0x48:
 			# "ALPH"
 			if not has_vp8x or has_image_chunk or has_alph or chunk_size < 1:
@@ -3803,23 +3950,25 @@ func _inspect_webp_bytes(bytes: PackedByteArray) -> Dictionary:
 	if has_alph and (vp8x_flags & 0x10) == 0:
 		return {"ok": false, "unsupported": false, "reason": "invalid_webp_alph"}
 
+	var deep_webp: bool = _needs_deep_bitstream_check(n, w, h)
 	if has_alph:
 		if alph_comp == 0:
 			if alph_size - 1 < w * h:
 				return {"ok": false, "unsupported": false, "reason": "invalid_webp_alph"}
-		else:
+		elif deep_webp:
 			var alph_res: Dictionary = _validate_vp8l_stream(bytes, alph_pos + 9, alph_pos + 8 + alph_size, w, h)
 			if not bool(alph_res.get("ok", false)):
 				return {"ok": false, "unsupported": false, "reason": "invalid_webp_alph"}
 
-	if image_chunk_type == "VP8L":
-		var vp8l_res: Dictionary = _validate_vp8l_stream(bytes, img_pos + 13, img_pos + 8 + img_size, w, h)
-		if not bool(vp8l_res.get("ok", false)):
-			return vp8l_res
-	else:
-		var vp8_res: Dictionary = _validate_vp8_bitstream(bytes, img_pos + 8, img_pos + 8 + img_size, w, h, riff_end)
-		if not bool(vp8_res.get("ok", false)):
-			return vp8_res
+	if deep_webp:
+		if image_chunk_type == "VP8L":
+			var vp8l_res: Dictionary = _validate_vp8l_stream(bytes, img_pos + 13, img_pos + 8 + img_size, w, h)
+			if not bool(vp8l_res.get("ok", false)):
+				return vp8l_res
+		else:
+			var vp8_res: Dictionary = _validate_vp8_bitstream(bytes, img_pos + 8, img_pos + 8 + img_size, w, h, riff_end)
+			if not bool(vp8_res.get("ok", false)):
+				return vp8_res
 
 	return {"ok": true, "format": "webp", "w": w, "h": h}
 
@@ -3966,6 +4115,12 @@ func _prepare_image_bytes(bytes: PackedByteArray, ext_hint: String) -> Dictionar
 		return header
 
 	var fmt: String = str(header["format"])
+	var force_png_transcode: bool = bool(header.get("transcode_png", false))
+	if not force_png_transcode and (fmt == "png" or fmt == "jpg" or fmt == "webp") and not _needs_deep_bitstream_check(bytes.size(), int(header.get("w", 0)), int(header.get("h", 0))):
+		var fast_ext: String = fmt
+		if fmt == "jpg" and ext_hint.strip_edges().to_lower() == "jpeg":
+			fast_ext = "jpeg"
+		return {"ok": true, "bytes": bytes, "ext": fast_ext, "w": int(header.get("w", 0)), "h": int(header.get("h", 0))}
 	var img := Image.new()
 	var err: Error = ERR_INVALID_DATA
 	match fmt:
@@ -3974,7 +4129,8 @@ func _prepare_image_bytes(bytes: PackedByteArray, ext_hint: String) -> Dictionar
 		"jpg":
 			err = img.load_jpg_from_buffer(bytes)
 		"webp":
-			err = img.load_webp_from_buffer(bytes)
+			var webp_load_bytes: PackedByteArray = header.get("normalized_bytes", bytes) as PackedByteArray
+			err = img.load_webp_from_buffer(webp_load_bytes)
 		"bmp":
 			var bmp_bytes: PackedByteArray = bytes
 			var bmp_bf_off: int = int(header.get("bf_off", 54))
@@ -4013,16 +4169,16 @@ func _prepare_image_bytes(bytes: PackedByteArray, ext_hint: String) -> Dictionar
 	if not _valid_dimensions(img.get_width(), img.get_height()):
 		return {"ok": false, "unsupported": false, "reason": "image_dimensions_out_of_bounds"}
 
-	if fmt == "bmp" or fmt == "svg":
+	if fmt == "bmp" or fmt == "svg" or force_png_transcode:
 		var png_bytes: PackedByteArray = img.save_png_to_buffer()
 		if png_bytes.is_empty():
 			return {"ok": false, "unsupported": false, "reason": "png_transcode_failed"}
-		return {"ok": true, "bytes": png_bytes, "ext": "png"}
+		return {"ok": true, "bytes": png_bytes, "ext": "png", "w": img.get_width(), "h": img.get_height()}
 
 	var out_ext: String = fmt
 	if fmt == "jpg" and ext_hint.strip_edges().to_lower() == "jpeg":
 		out_ext = "jpeg"
-	return {"ok": true, "bytes": bytes, "ext": out_ext}
+	return {"ok": true, "bytes": bytes, "ext": out_ext, "w": img.get_width(), "h": img.get_height()}
 
 
 func _parse_json_dict(raw: Variant) -> Dictionary:
@@ -4045,25 +4201,25 @@ func prevalidate_local_refs(
 	logical_refs: Array,
 	assets_map: Dictionary,
 	source: RefCounted,
-	session: RefCounted
+	session: RefCounted,
+	host: RefCounted = null
 ) -> void:
 	if logical_refs.is_empty() or source == null or not source.has_method("read_bytes"):
 		return
-	if OS.get_processor_count() <= 1:
+	if OS.get_processor_count() <= 1 and host == null:
 		return
 	if session != null and session.has_method("is_cancelled") and bool(session.is_cancelled()):
 		return
 
-	_ensure_all_tables()
-
 	var seen_refs: Dictionary = {}
 	var seen_hashes: Dictionary = {}
 	var items: Array[Dictionary] = []
+	var has_small_files: bool = false
 	for ref_v: Variant in logical_refs:
 		if session != null and session.has_method("is_cancelled") and bool(session.is_cancelled()):
 			return
 		var logical_ref: String = str(ref_v)
-		if logical_ref.strip_edges().is_empty() or seen_refs.has(logical_ref):
+		if logical_ref.strip_edges().is_empty() or seen_refs.has(logical_ref) or _ref_cache.has(logical_ref):
 			continue
 		seen_refs[logical_ref] = true
 
@@ -4089,6 +4245,8 @@ func prevalidate_local_refs(
 		if _hash_cache.has(raw_key) or _prep_cache.has(raw_key) or seen_hashes.has(raw_key):
 			continue
 		seen_hashes[raw_key] = true
+		if raw_bytes.size() <= _DEEP_BITSTREAM_MAX_BYTES:
+			has_small_files = true
 		items.append({
 			"raw_key": raw_key,
 			"bytes": raw_bytes,
@@ -4099,8 +4257,12 @@ func prevalidate_local_refs(
 	if items.is_empty():
 		return
 
+	if has_small_files:
+		_ensure_all_tables()
+
 	var batch_start: int = 0
 	var total_items: int = items.size()
+	var prepared_ok_keys: Array[String] = []
 	while batch_start < total_items:
 		if session != null and session.has_method("is_cancelled") and bool(session.is_cancelled()):
 			return
@@ -4117,7 +4279,11 @@ func prevalidate_local_refs(
 
 		if batch.size() == 1:
 			var single: Dictionary = batch[0]
-			_prep_cache[str(single["raw_key"])] = _prepare_image_bytes(single["bytes"] as PackedByteArray, str(single["ext"]))
+			var skey: String = str(single["raw_key"])
+			var sprep: Dictionary = _prepare_image_bytes(single["bytes"] as PackedByteArray, str(single["ext"]))
+			_prep_cache[skey] = sprep
+			if bool(sprep.get("ok", false)):
+				prepared_ok_keys.append(skey)
 			continue
 
 		batch.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["size"]) > int(b["size"]))
@@ -4127,10 +4293,89 @@ func prevalidate_local_refs(
 		var worker_fn: Callable = func(idx: int) -> void:
 			var item: Dictionary = batch[idx]
 			batch_results[idx] = _prepare_image_bytes(item["bytes"] as PackedByteArray, str(item["ext"]))
-		var task_id: int = WorkerThreadPool.add_group_task(worker_fn, b_count, -1, true)
-		WorkerThreadPool.wait_for_group_task_completion(task_id)
+		if OS.get_processor_count() <= 1:
+			for s_i: int in range(b_count):
+				worker_fn.call(s_i)
+		else:
+			var task_id: int = WorkerThreadPool.add_group_task(worker_fn, b_count, -1, true)
+			WorkerThreadPool.wait_for_group_task_completion(task_id)
 		for idx2: int in range(b_count):
-			_prep_cache[str(batch[idx2]["raw_key"])] = batch_results[idx2]
+			var bkey: String = str(batch[idx2]["raw_key"])
+			var bprep: Dictionary = batch_results[idx2]
+			_prep_cache[bkey] = bprep
+			if bool(bprep.get("ok", false)):
+				prepared_ok_keys.append(bkey)
+
+	var dest_var: Variant = host.get("destination") if host != null else null
+	var dest_str: String = str(dest_var).strip_edges() if (dest_var is String) else ""
+	var can_batch_publish: bool = (
+		not dest_str.is_empty()
+		and not prepared_ok_keys.is_empty()
+		and _shared_asset_store != null
+		and _shared_asset_store.has_method("PublishBatch")
+		and (ResourceLoader.exists(_SHARED_ASSET_STORE_PATH) or _allow_mock_store)
+	)
+	if can_batch_publish:
+		var pub_count: int = prepared_ok_keys.size()
+		var out_shas: Array[String] = []
+		out_shas.resize(pub_count)
+		var sha_worker: Callable = func(pidx: int) -> void:
+			var rkey_p: String = prepared_ok_keys[pidx]
+			var prep_p: Dictionary = _prep_cache[rkey_p] as Dictionary
+			var ob_p: PackedByteArray = prep_p["bytes"] as PackedByteArray
+			out_shas[pidx] = _sha256_bytes(ob_p)
+		if pub_count == 1 or OS.get_processor_count() <= 1:
+			for p_i: int in range(pub_count):
+				sha_worker.call(p_i)
+		else:
+			var sha_task: int = WorkerThreadPool.add_group_task(sha_worker, pub_count, -1, true)
+			WorkerThreadPool.wait_for_group_task_completion(sha_task)
+
+		var batch_items: Array = []
+		var batch_records: Array[Dictionary] = []
+		for pidx2: int in range(pub_count):
+			var rkey2: String = prepared_ok_keys[pidx2]
+			var prep2: Dictionary = _prep_cache[rkey2] as Dictionary
+			var osha2: String = out_shas[pidx2]
+			var oext2: String = str(prep2["ext"])
+			var aref2: String = "asset://%s.%s" % [osha2, oext2]
+			var final_ref2: String = aref2
+			if session != null and session.has_method("validate_sprite_path"):
+				final_ref2 = str(session.validate_sprite_path(aref2))
+			if final_ref2.is_empty():
+				continue
+			batch_items.append({
+				"reference": aref2,
+				"bytes": prep2["bytes"],
+			})
+			batch_records.append({
+				"raw_key": rkey2,
+				"final_ref": final_ref2,
+				"w": int(prep2.get("w", 0)),
+				"h": int(prep2.get("h", 0)),
+			})
+
+		if not batch_items.is_empty():
+			var global_dest: String = ProjectSettings.globalize_path(dest_str)
+			var b_raw: Variant = _shared_asset_store.PublishBatch(global_dest, batch_items)
+			var b_res: Dictionary = _parse_json_dict(b_raw)
+			if bool(b_res.get("ok", false)):
+				var created_v: Variant = b_res.get("created", [])
+				if created_v is Array:
+					for cp_v: Variant in created_v as Array:
+						var cp_s: String = str(cp_v)
+						if not cp_s.is_empty():
+							_published_files.append(cp_s)
+				for rec: Dictionary in batch_records:
+					var rk_done: String = str(rec["raw_key"])
+					_prep_cache.erase(rk_done)
+					_hash_cache[rk_done] = {
+						"ok": true,
+						"sprite_path": str(rec["final_ref"]),
+						"status": "local_published",
+						"width": int(rec.get("w", 0)),
+						"height": int(rec.get("h", 0)),
+					}
 
 
 func publish_local_bytes(
@@ -4183,9 +4428,146 @@ func publish_local_bytes(
 		if final_ref.is_empty():
 			return {"ok": false, "unsupported": false, "reason": "invalid_sprite_path:" + asset_ref}
 
-	var ok_res: Dictionary = {"ok": true, "sprite_path": final_ref, "status": "local_published"}
+	var ok_res: Dictionary = {
+		"ok": true,
+		"sprite_path": final_ref,
+		"status": "local_published",
+		"width": int(prep.get("w", 0)),
+		"height": int(prep.get("h", 0)),
+	}
 	_hash_cache[raw_key] = ok_res
 	return ok_res.duplicate()
+
+
+func _can_synthesize_builtin_fvtt_icon(logical_ref: String) -> bool:
+	var norm: String = logical_ref.strip_edges().replace("\\", "/").to_lower()
+	while norm.begins_with("./") or norm.begins_with("/"):
+		norm = norm.substr(2) if norm.begins_with("./") else norm.substr(1)
+	var ext: String = norm.get_extension()
+	if not (ext in ["svg", "webp", "png", "jpg", "jpeg"]):
+		return false
+	if norm.begins_with("icons/") or norm.begins_with("ui/"):
+		return true
+	if norm.begins_with("systems/") and ("/tokens/" in norm or "/icons/" in norm):
+		return true
+	return false
+
+
+func _synthesize_builtin_fvtt_icon_svg(logical_ref: String) -> PackedByteArray:
+	var norm: String = logical_ref.strip_edges().replace("\\", "/").to_lower()
+	var stem: String = norm.get_file().get_basename()
+	var bg_fill: String = "#23201d"
+	var rim_stroke: String = "#c8a464"
+	var fg_fill: String = "#f0e6d2"
+	var glyph_svg: String = ""
+
+	if stem.contains("trap") or stem.contains("net") or stem.contains("caltrop"):
+		bg_fill = "#2b1d19"
+		rim_stroke = "#d4844a"
+		glyph_svg = (
+			'<circle cx="64" cy="64" r="34" fill="none" stroke="#8c7a6b" stroke-width="5"/>'
+			+ '<path d="M28 64 L40 50 L48 64 L56 48 L64 64 L72 48 L80 64 L88 50 L100 64" fill="none" stroke="' + fg_fill + '" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>'
+			+ '<path d="M28 66 L40 80 L48 66 L56 82 L64 66 L72 82 L80 66 L88 80 L100 66" fill="none" stroke="' + fg_fill + '" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>'
+			+ '<circle cx="64" cy="65" r="7" fill="#d4844a"/>'
+		)
+	elif stem.contains("door") or stem.contains("gate") or stem.contains("lock") or stem.contains("padlock"):
+		bg_fill = "#261f18"
+		rim_stroke = "#c89b54"
+		glyph_svg = (
+			'<path d="M40 96 L40 46 A24 24 0 0 1 88 46 L88 96 Z" fill="#6b4829" stroke="' + fg_fill + '" stroke-width="4"/>'
+			+ '<line x1="64" y1="24" x2="64" y2="96" stroke="#3b2614" stroke-width="3"/>'
+			+ '<circle cx="76" cy="66" r="5" fill="#e6c167"/>'
+		)
+	elif stem.contains("stair") or stem.contains("ladder") or stem.contains("step"):
+		bg_fill = "#1e2429"
+		rim_stroke = "#8cb4d2"
+		glyph_svg = (
+			'<path d="M32 90 L50 90 L50 72 L68 72 L68 54 L86 54 L86 36 L98 36" fill="none" stroke="' + fg_fill + '" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>'
+		)
+	elif stem.contains("skull") or stem.contains("dead") or stem.contains("bone"):
+		bg_fill = "#241b24"
+		rim_stroke = "#b589c6"
+		glyph_svg = (
+			'<path d="M40 58 A24 22 0 1 1 88 58 C88 70 80 76 78 86 L50 86 C48 76 40 70 40 58 Z" fill="' + fg_fill + '"/>'
+			+ '<circle cx="54" cy="58" r="6" fill="#241b24"/>'
+			+ '<circle cx="74" cy="58" r="6" fill="#241b24"/>'
+			+ '<line x1="58" y1="76" x2="58" y2="86" stroke="#241b24" stroke-width="3"/>'
+			+ '<line x1="64" y1="76" x2="64" y2="86" stroke="#241b24" stroke-width="3"/>'
+			+ '<line x1="70" y1="76" x2="70" y2="86" stroke="#241b24" stroke-width="3"/>'
+		)
+	elif stem.contains("chest") or stem.contains("loot") or stem.contains("coin") or stem.contains("bag"):
+		bg_fill = "#292114"
+		rim_stroke = "#e0b347"
+		glyph_svg = (
+			'<rect x="34" y="46" width="60" height="42" rx="6" fill="#7c5227" stroke="' + fg_fill + '" stroke-width="4"/>'
+			+ '<line x1="34" y1="62" x2="94" y2="62" stroke="' + fg_fill + '" stroke-width="4"/>'
+			+ '<rect x="58" y="56" width="12" height="14" rx="2" fill="#e0b347"/>'
+		)
+	elif stem.contains("book") or stem.contains("scroll") or stem.contains("journal"):
+		bg_fill = "#1c2430"
+		rim_stroke = "#7fa8d6"
+		glyph_svg = (
+			'<rect x="38" y="34" width="52" height="60" rx="5" fill="#3a5273" stroke="' + fg_fill + '" stroke-width="4"/>'
+			+ '<line x1="48" y1="34" x2="48" y2="94" stroke="' + fg_fill + '" stroke-width="3"/>'
+			+ '<line x1="56" y1="50" x2="80" y2="50" stroke="' + fg_fill + '" stroke-width="3"/>'
+			+ '<line x1="56" y1="62" x2="80" y2="62" stroke="' + fg_fill + '" stroke-width="3"/>'
+		)
+	elif stem.contains("light") or stem.contains("sun") or stem.contains("torch") or stem.contains("fire") or stem.contains("aura") or stem.contains("hazard"):
+		bg_fill = "#2c2014"
+		rim_stroke = "#f0a843"
+		glyph_svg = (
+			'<circle cx="64" cy="64" r="18" fill="#f5c453" stroke="' + fg_fill + '" stroke-width="3"/>'
+			+ '<line x1="64" y1="28" x2="64" y2="40" stroke="#f5c453" stroke-width="4" stroke-linecap="round"/>'
+			+ '<line x1="64" y1="88" x2="64" y2="100" stroke="#f5c453" stroke-width="4" stroke-linecap="round"/>'
+			+ '<line x1="28" y1="64" x2="40" y2="64" stroke="#f5c453" stroke-width="4" stroke-linecap="round"/>'
+			+ '<line x1="88" y1="64" x2="100" y2="64" stroke="#f5c453" stroke-width="4" stroke-linecap="round"/>'
+		)
+	elif stem.contains("mystery") or stem.contains("cowled") or stem.contains("person") or stem.contains("man") or norm.contains("/humanoid/"):
+		bg_fill = "#1f2329"
+		rim_stroke = "#b89d68"
+		glyph_svg = (
+			'<circle cx="64" cy="48" r="15" fill="' + fg_fill + '"/>'
+			+ '<path d="M36 94 C36 74 48 66 64 66 C80 66 92 74 92 94 Z" fill="' + fg_fill + '"/>'
+		)
+	elif norm.contains("/beast/") or stem.contains("camel") or stem.contains("horse") or stem.contains("wolf") or stem.contains("bear") or stem.contains("hound") or stem.contains("spider"):
+		bg_fill = "#262018"
+		rim_stroke = "#c99c58"
+		glyph_svg = (
+			'<circle cx="44" cy="54" r="9" fill="' + fg_fill + '"/>'
+			+ '<circle cx="56" cy="42" r="9" fill="' + fg_fill + '"/>'
+			+ '<circle cx="72" cy="42" r="9" fill="' + fg_fill + '"/>'
+			+ '<circle cx="84" cy="54" r="9" fill="' + fg_fill + '"/>'
+			+ '<path d="M46 78 C46 64 54 58 64 58 C74 58 82 64 82 78 C82 88 74 92 64 92 C54 92 46 88 46 78 Z" fill="' + fg_fill + '"/>'
+		)
+	elif norm.contains("/dragon/") or norm.contains("/fiend/") or norm.contains("/monstrosity/") or norm.contains("/aberration/"):
+		bg_fill = "#2b191c"
+		rim_stroke = "#d66b52"
+		glyph_svg = (
+			'<path d="M34 40 L52 56 L64 34 L76 56 L94 40 L84 86 L64 96 L44 86 Z" fill="#7a2f28" stroke="' + fg_fill + '" stroke-width="4" stroke-linejoin="round"/>'
+			+ '<circle cx="55" cy="66" r="4" fill="#f5c453"/>'
+			+ '<circle cx="73" cy="66" r="4" fill="#f5c453"/>'
+		)
+	elif norm.contains("/undead/"):
+		bg_fill = "#241b24"
+		rim_stroke = "#b589c6"
+		glyph_svg = (
+			'<path d="M40 58 A24 22 0 1 1 88 58 C88 70 80 76 78 86 L50 86 C48 76 40 70 40 58 Z" fill="' + fg_fill + '"/>'
+			+ '<circle cx="54" cy="58" r="6" fill="#241b24"/>'
+			+ '<circle cx="74" cy="58" r="6" fill="#241b24"/>'
+		)
+	else:
+		glyph_svg = (
+			'<polygon points="64,30 92,64 64,98 36,64" fill="none" stroke="' + fg_fill + '" stroke-width="5"/>'
+			+ '<circle cx="64" cy="64" r="10" fill="' + rim_stroke + '"/>'
+		)
+
+	var svg_xml: String = (
+		'<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">'
+		+ '<circle cx="64" cy="64" r="58" fill="' + bg_fill + '" stroke="' + rim_stroke + '" stroke-width="6"/>'
+		+ glyph_svg
+		+ '</svg>'
+	)
+	return svg_xml.to_utf8_buffer()
 
 
 func resolve_sprite_ref(
@@ -4240,10 +4622,20 @@ func resolve_sprite_ref(
 		return fail_rem.duplicate()
 
 	if kind == "system" or bool(asset_entry.get("external_or_missing", false)):
+		if _can_synthesize_builtin_fvtt_icon(logical_ref):
+			var builtin_svg: PackedByteArray = _synthesize_builtin_fvtt_icon_svg(logical_ref)
+			var builtin_pub: Dictionary = publish_local_bytes(builtin_svg, "svg", host, session)
+			if bool(builtin_pub.get("ok", false)):
+				_ref_cache[logical_ref] = builtin_pub
+				return builtin_pub.duplicate()
 		if not skip_missing:
 			return {"ok": false, "reason": "missing_asset:" + logical_ref}
 		if session != null and session.has_method("add_warning"):
-			session.add_warning("缺失本地或系统图片资源，已占位降级：" + logical_ref)
+			if _missing_asset_warn_count < _MAX_INDIVIDUAL_MISSING_WARNINGS:
+				_missing_asset_warn_count += 1
+				session.add_warning("缺失本地或系统图片资源，已占位降级：" + logical_ref)
+			else:
+				_suppressed_missing_asset_count += 1
 		var miss_res: Dictionary = {"ok": true, "sprite_path": "", "status": "skipped"}
 		_ref_cache[logical_ref] = miss_res
 		return miss_res.duplicate()

@@ -4,6 +4,37 @@ const _WAL_BLOCK_SIZE: int = 32768
 const _WAL_HEADER_SIZE: int = 7
 const _FOOTER_MAGIC_LO: int = 0x8b80fb57
 const _FOOTER_MAGIC_HI: int = 0xdb477524
+const _CRC32C_POLY: int = 0x82F63B78
+const _CRC32C_MASK_DELTA: int = 0xA282EAD8
+
+static var _crc32c_table := PackedInt64Array()
+
+
+static func _ensure_crc32c_table() -> void:
+	if not _crc32c_table.is_empty():
+		return
+	_crc32c_table.resize(256)
+	for i: int in 256:
+		var c: int = i
+		for _b: int in 8:
+			if (c & 1) != 0:
+				c = (c >> 1) ^ _CRC32C_POLY
+			else:
+				c = c >> 1
+		_crc32c_table[i] = c & 0xFFFFFFFF
+
+
+static func _crc32c_wal_masked(rtype: int, frag: PackedByteArray) -> int:
+	_ensure_crc32c_table()
+	var c: int = 0xFFFFFFFF
+	var idx0: int = (c ^ (rtype & 0xFF)) & 0xFF
+	c = ((c >> 8) & 0x00FFFFFF) ^ int(_crc32c_table[idx0])
+	for b: int in frag:
+		var idx: int = (c ^ int(b)) & 0xFF
+		c = ((c >> 8) & 0x00FFFFFF) ^ int(_crc32c_table[idx])
+	var raw: int = (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+	var rot: int = ((raw >> 15) | ((raw << 17) & 0xFFFFFFFF)) & 0xFFFFFFFF
+	return (rot + _CRC32C_MASK_DELTA) & 0xFFFFFFFF
 
 
 static func _is_valid_utf8(bytes: PackedByteArray) -> bool:
@@ -110,19 +141,26 @@ func has_collection(source: RefCounted, collection_name: String) -> bool:
 	var prefix: String = _resolve_prefix(collection_name)
 	if prefix.is_empty():
 		return false
-	if source.has_file(prefix + "/CURRENT"):
+	return has_collection_at_prefix(source, prefix)
+
+
+func has_collection_at_prefix(source: RefCounted, prefix: String) -> bool:
+	var clean_prefix: String = prefix.trim_suffix("/")
+	if source == null or clean_prefix.is_empty():
+		return false
+	if source.has_file(clean_prefix + "/CURRENT"):
 		return true
-	var files: PackedStringArray = source.list_files(prefix)
+	var files: PackedStringArray = source.list_files(clean_prefix)
 	for f: String in files:
-		if f.get_base_dir() != prefix:
+		if f.get_base_dir() != clean_prefix:
 			continue
 		var fname: String = f.get_file()
-		if fname.begins_with("MANIFEST-") or f.ends_with(".ldb") or f.ends_with(".log"):
+		if fname.begins_with("MANIFEST-") or fname.ends_with(".ldb") or fname.ends_with(".sst") or fname.ends_with(".log"):
 			return true
 	return false
 
 
-func parse_wal_bytes(bytes: PackedByteArray) -> Dictionary:
+func parse_wal_bytes(bytes: PackedByteArray, log_label: String = "") -> Dictionary:
 	var records: Array[PackedByteArray] = []
 	var warnings: Array[String] = []
 	var parse_errors: int = 0
@@ -138,7 +176,8 @@ func parse_wal_bytes(bytes: PackedByteArray) -> Dictionary:
 		var block_end: int = mini(block_start + _WAL_BLOCK_SIZE, n)
 		var pos: int = block_start
 		while pos <= block_end - _WAL_HEADER_SIZE:
-			var _crc: int = bytes.decode_u32(pos)
+			var rec_offset: int = pos
+			var expected_crc: int = bytes.decode_u32(pos)
 			var length: int = bytes.decode_u16(pos + 4)
 			var rtype: int = bytes[pos + 6]
 			pos += _WAL_HEADER_SIZE
@@ -147,13 +186,22 @@ func parse_wal_bytes(bytes: PackedByteArray) -> Dictionary:
 				break
 			if length < 0 or pos > block_end or length > block_end - pos:
 				parse_errors += 1
-				warnings.append("LevelDB WAL 记录在偏移 %d 处截断，已提前终止" % pos)
+				warnings.append("LevelDB WAL 记录在偏移 %d 处截断，已提前终止" % rec_offset)
 				in_fragment = false
 				frag_buf = PackedByteArray()
 				return {"ok": true, "records": records, "parse_errors": parse_errors, "warnings": warnings}
 
 			var frag: PackedByteArray = bytes.slice(pos, pos + length) if length > 0 else PackedByteArray()
 			pos += length
+
+			var actual_crc: int = _crc32c_wal_masked(rtype, frag)
+			if actual_crc != expected_crc:
+				parse_errors += 1
+				var where_label := ("%s 偏移 %d" % [log_label, rec_offset]) if not log_label.is_empty() else ("偏移 %d" % rec_offset)
+				warnings.append("LevelDB WAL %s 处记录 CRC32C 校验失败（0x%08x != 0x%08x），已丢弃损坏记录" % [where_label, expected_crc, actual_crc])
+				in_fragment = false
+				frag_buf = PackedByteArray()
+				continue
 
 			if rtype == 1:
 				if in_fragment:
@@ -520,7 +568,18 @@ func read_collection(
 	session: RefCounted = null
 ) -> Dictionary:
 	var prefix: String = _resolve_prefix(collection_name)
-	if prefix.is_empty() or not has_collection(source, collection_name):
+	return read_collection_at_prefix(source, prefix, collection_name, snappy_impl, session)
+
+
+func read_collection_at_prefix(
+	source: RefCounted,
+	raw_prefix: String,
+	collection_name: String,
+	snappy_impl: RefCounted,
+	session: RefCounted = null
+) -> Dictionary:
+	var prefix: String = raw_prefix.trim_suffix("/")
+	if not has_collection_at_prefix(source, prefix):
 		return {
 			"ok": false,
 			"reason": "leveldb_collection_not_found:" + prefix,
@@ -543,7 +602,7 @@ func read_collection(
 			continue
 		var fname: String = fpath.get_file()
 		var fnum: int = _parse_file_number(fname)
-		if fname.ends_with(".ldb"):
+		if fname.ends_with(".ldb") or fname.ends_with(".sst"):
 			all_ldb_sorted.append(fpath)
 			if fnum >= 0:
 				ldb_by_num[fnum] = fpath
@@ -691,7 +750,7 @@ func read_collection(
 				}
 		if lbytes.is_empty():
 			continue
-		var wres: Dictionary = parse_wal_bytes(lbytes)
+		var wres: Dictionary = parse_wal_bytes(lbytes, log_rel)
 		for ww: String in wres.get("warnings", []):
 			warnings.append(ww)
 		parse_errors += int(wres.get("parse_errors", 0))
@@ -746,10 +805,13 @@ func read_collection(
 				if not sublevels.has(sublevel):
 					sublevels[sublevel] = {}
 				(sublevels[sublevel] as Dictionary)[rec_key] = doc
-				if sublevel == primary_sublevel:
+				if sublevel == collection_name or sublevel == primary_sublevel:
 					docs.append(doc)
 				continue
 		docs.append(doc)
+
+	if docs.is_empty() and (not all_ldb_sorted.is_empty() or not all_log_sorted.is_empty() or source.has_file(current_rel)):
+		warnings.append("LevelDB %s（%s）未解析出任何有效 %s 文档" % [prefix, collection_name, collection_name])
 
 	if session != null and session.has_method("add_warning"):
 		for w_msg: String in warnings:

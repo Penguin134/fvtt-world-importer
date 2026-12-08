@@ -1,10 +1,10 @@
-# `fvtt-world-importer` 详细实现方案与技术设计文档
+# `fvtt-world-importer` v0.4.0 — 详细实现方案与技术设计文档
 
-> **目标运行时**：Fu VTT 现役 `Practice` 主线（`fus.session-plugin.v1`，`host_api = 1`，`scope = "session"`，`Godot Engine v4.8.beta1.mono` + `.NET 10 CoreCLR`）  
-> **插件标识**：目录 `mods/fvtt-world-importer/`｜清单 ID `fvtt_world_importer`｜入口 `entry.gd`  
-> **适用范围**：通用 Foundry VTT（FVTT v9–v14，NeDB 与 LevelDB）世界包（`world.json` + `data/`）与冒险模组（`module.json` + `packs/`）导入（支持 `.zip` 归档与已解压目录）：  
-> - **`dnd5e`**：完整映射场景、墙体/门窗/光源、PC 角色卡（`dnd_character_sheet` `card_schema` v2）、怪物图鉴面板（`comp_monster_statblock.gd`）与血条气泡（`comp_stat_bubble.gd`，`auto_bridge = true`）；法术与装备嵌入角色卡或怪物动作中，不作为独立桌面实体导出。  
-> - **`pf2e`**：完整映射场景、墙体/门窗/光源，并为所有含生命值的 `character` / `npc` / `hazard` 挂载独立属性气泡（`comp_stat_bubble.gd`，`auto_bridge = false`），`loot` 映射为非单位装饰物件（`add_object_sprite`），严禁泄漏 D&D 角色卡或怪物图鉴组件。
+> **目标运行时**：Fu VTT `fus.session-plugin.v1`（`host_api = 1`，`scope = "session"`，`Godot Engine v4.8.beta1.mono` + `.NET 10 CoreCLR`），通过运行时三探针双代适配同时兼容 Pre-L1（`v0.0.92`）、L1 双写（`ansur-dev`）及未来 L1-only 宿主。  
+> **插件标识**：目录 `mods/fvtt-world-importer/`｜清单 ID `fvtt_world_importer`｜版本 `0.4.0`｜入口 `entry.gd`  
+> **适用范围**：通用 Foundry VTT（FVTT v9–v14，NeDB 与 LevelDB）世界包（`world.json` + `data/`）与冒险模组（`module.json` + `packs/`）导入（支持 `.zip` / `.rar` / `.7z` / `.tar` / `.gz` / `.json` / `.db` 与已解压目录）：  
+> - **`dnd5e`**：完整映射场景盒子与目录分类、墙体/门窗/光源、图钉传送与矢量标注、PC 角色卡（按宿主探测写入 `legacy_dnd_character_sheet` 或 `dnd_character_sheet`，以及 L1 宿主专属 `fus.l1_kernel`）、怪物图鉴面板（`comp_legacy_monster_statblock.gd` / `comp_monster_statblock.gd`）、Backpack 背包与实体库、`auto_bridge = true` 属性气泡（35 KiB 单卡预算压缩 + `dnd5e 4.x` `activities` / `delta`）。  
+> - **`pf2e`**：完整映射场景盒子、墙体/门窗/光源（含距离墙转遮挡墙与暗门隐藏），并为所有含生命值的 `character` / `npc` / `familiar` / `hazard` 挂载独立属性气泡（`comp_stat_bubble.gd`，`auto_bridge = false`），`loot` 映射为非单位装饰物件（`add_object_sprite`），严禁写入 D&D 角色卡、怪物图鉴或 `fus.l1_kernel`。
 
 ---
 

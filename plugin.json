@@ -3,15 +3,20 @@
   "host_api": 1,
   "scope": "session",
   "id": "fvtt_world_importer",
-  "version": "0.1.0",
-  "name": "FVTT 世界包导入",
-  "description": "导入 Foundry VTT (FVTT) 世界包（.zip 归档或解压目录中的 world.json），在 Fu vtt 中创建对应场景、角色卡资源与怪物资源。",
+  "version": "0.4.0",
+  "name": "FVTT 世界与地图包导入",
+  "description": "支持导入 Foundry VTT 压缩包（.zip / .rar / .7z / .tar / .gz）或清单文件（world.json / module.json / .db），自动生成 Fu VTT 场景盒子、分类目录、门墙照明、图钉传送、Backpack 背包、实体库与属性气泡；D&D 5e 自动适配 L1/旧版角色卡与怪物图鉴，Pathfinder 2e（pf2e）角色/NPC/怪物导入为棋子与属性气泡。",
   "entry": "entry.gd",
   "import_extensions": [
     "zip",
-    "json"
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "json",
+    "db"
   ],
-  "import_action_label": "导入 FVTT 世界包",
+  "import_action_label": "导入 FVTT 世界/地图包",
   "settings": [
     {
       "id": "proxy",
@@ -23,25 +28,25 @@
     {
       "id": "import_scenes",
       "type": "bool",
-      "label": "导入场景地图与墙体照明",
+      "label": "导入场景盒子、地图、门墙照明与图钉传送",
       "default": true
     },
     {
       "id": "import_characters",
       "type": "bool",
-      "label": "导入角色卡资源",
+      "label": "导入角色卡、背包与角色栏资源",
       "default": true
     },
     {
       "id": "import_monsters",
       "type": "bool",
-      "label": "导入怪物资源",
+      "label": "导入怪物面板与状态气泡资源",
       "default": true
     },
     {
       "id": "include_hidden",
       "type": "bool",
-      "label": "包含隐藏场景、墙体与物件",
+      "label": "包含隐藏场景、暗门与隐藏物件",
       "default": true
     },
     {
@@ -50,5 +55,54 @@
       "label": "缺失图片时占位降级而非中止",
       "default": true
     }
-  ]
+  ],
+  "localization": {
+    "default_locale": "zh_CN",
+    "messages": {
+      "zh_CN": {
+        "plugin.name": "FVTT 世界与地图包导入",
+        "plugin.description": "支持导入 Foundry VTT 压缩包（.zip / .rar / .7z / .tar / .gz）或清单文件（world.json / module.json / .db），自动生成 Fu VTT 场景盒子、分类目录、门墙照明、图钉传送、Backpack 背包、实体库与属性气泡；D&D 5e 自动适配 L1/旧版角色卡与怪物图鉴，Pathfinder 2e（pf2e）角色/NPC/怪物导入为棋子与属性气泡。",
+        "settings.import_scenes.label": "导入场景盒子、地图、门墙照明与图钉传送",
+        "settings.import_characters.label": "导入角色卡、背包与角色栏资源",
+        "settings.import_monsters.label": "导入怪物面板与状态气泡资源",
+        "settings.include_hidden.label": "包含隐藏场景、暗门与隐藏物件",
+        "settings.skip_missing_assets.label": "缺失图片时占位降级而非中止",
+        "settings.proxy.label": "图片下载代理",
+        "settings.proxy.placeholder": "留空使用系统网络，或填写 http://127.0.0.1:7890"
+      },
+      "en": {
+        "plugin.name": "Foundry VTT World & Map Importer",
+        "plugin.description": "Import Foundry VTT archives (.zip, .rar, .7z, .tar, .gz) or manifests (world.json, module.json, .db) into Fu VTT scene boxes, folders, doors, walls, lights, map pins, inventories, and the entity library. Supports D&D 5e (L1 & legacy character sheets/monster statblocks) and Pathfinder 2e (characters, NPCs, and monsters imported as tokens with stat bubbles).",
+        "settings.import_scenes.label": "Import scenes, maps, lights & walls",
+        "settings.import_characters.label": "Import character sheets & tokens",
+        "settings.import_monsters.label": "Import monsters & status bubbles",
+        "settings.include_hidden.label": "Include hidden scenes, doors & items",
+        "settings.skip_missing_assets.label": "Use placeholders for missing images",
+        "settings.proxy.label": "Image download proxy",
+        "settings.proxy.placeholder": "Optional, e.g. http://127.0.0.1:7890"
+      },
+      "es": {
+        "plugin.name": "Importador de mundos y mapas de Foundry VTT",
+        "plugin.description": "Importa archivos de Foundry VTT (.zip, .rar, .7z, .tar, .gz) o manifiestos (world.json, module.json, .db) a cajas de escena, carpetas, puertas, paredes, luces, marcadores, inventarios y biblioteca de entidades en Fu VTT. Compatible con D&D 5e (fichas y paneles L1/clásicos) y Pathfinder 2e (personajes, PNJ y monstruos importados como fichas con indicadores de estado).",
+        "settings.import_scenes.label": "Importar escenas, mapas, luces y muros",
+        "settings.import_characters.label": "Importar fichas de personaje y tokens",
+        "settings.import_monsters.label": "Importar monstruos e indicadores",
+        "settings.include_hidden.label": "Incluir escenas, puertas y ocultos",
+        "settings.skip_missing_assets.label": "Usar marcadores si faltan imágenes",
+        "settings.proxy.label": "Proxy de descarga de imágenes",
+        "settings.proxy.placeholder": "Opcional, p. ej. http://127.0.0.1:7890"
+      },
+      "zh_TW": {
+        "plugin.name": "FVTT 世界與地圖包匯入",
+        "plugin.description": "支援匯入 Foundry VTT 壓縮檔（.zip / .rar / .7z / .tar / .gz）或清單檔案（world.json / module.json / .db），自動生成 Fu VTT 場景盒子、分類目錄、門牆照明、圖釘傳送、背包、實體庫與狀態氣泡；D&D 5e 自動適配 L1/舊版角色卡與怪物圖鑑，Pathfinder 2e（pf2e）角色/NPC/怪物匯入為棋子與狀態氣泡。",
+        "settings.import_scenes.label": "匯入場景盒子、地圖、門牆照明與圖釘傳送",
+        "settings.import_characters.label": "匯入角色卡、背包與角色欄資源",
+        "settings.import_monsters.label": "匯入怪物面板與狀態氣泡資源",
+        "settings.include_hidden.label": "包含隱藏場景、暗門與隱藏物件",
+        "settings.skip_missing_assets.label": "缺失圖片時佔位降級而非中止",
+        "settings.proxy.label": "圖片下載代理",
+        "settings.proxy.placeholder": "留空使用系統網路，或填寫 http://127.0.0.1:7890"
+      }
+    }
+  }
 }

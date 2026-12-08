@@ -58,8 +58,41 @@ func _load_modules() -> Dictionary:
 	return {"ok": true, "scripts": scripts}
 
 
+func _find_dir_manifest_path(dir_path: String) -> String:
+	for mf: String in ["world.json", "module.json"]:
+		var direct: String = dir_path.path_join(mf)
+		if FileAccess.file_exists(direct):
+			return direct
+	var da: DirAccess = DirAccess.open(dir_path)
+	if da != null and da.list_dir_begin() == OK:
+		var subdirs: Array[String] = []
+		while true:
+			var item: String = da.get_next()
+			if item.is_empty():
+				break
+			if item == "." or item == "..":
+				continue
+			if da.current_is_dir():
+				subdirs.append(item)
+		da.list_dir_end()
+		if subdirs.size() == 1:
+			var sub_root: String = dir_path.path_join(subdirs[0])
+			for mf2: String in ["world.json", "module.json"]:
+				var nested: String = sub_root.path_join(mf2)
+				if FileAccess.file_exists(nested):
+					return nested
+	return ""
+
+
 func _read_file_length(path: String) -> int:
-	if path.is_empty() or not FileAccess.file_exists(path):
+	if path.is_empty():
+		return -1
+	if not FileAccess.file_exists(path):
+		if DirAccess.dir_exists_absolute(path):
+			var mf_path: String = _find_dir_manifest_path(path)
+			if not mf_path.is_empty():
+				return maxi(1, _read_file_length(mf_path))
+			return 0
 		return -1
 	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
 	if file == null:
@@ -164,6 +197,8 @@ func _parse_core_major(world_json: Dictionary, manifest_kind: String = "world") 
 				if cv2 is String and not (cv2 as String).strip_edges().is_empty():
 					ver_str = (cv2 as String).strip_edges()
 					break
+				elif cv2 is int or cv2 is float:
+					return maxi(0, int(cv2))
 	if ver_str.is_empty():
 		var ccv_v: Variant = world_json.get("compatibleCoreVersion", null)
 		if ccv_v is String and not (ccv_v as String).strip_edges().is_empty():
@@ -182,34 +217,54 @@ func _parse_core_major(world_json: Dictionary, manifest_kind: String = "world") 
 	return 0
 
 
-func _is_hard_collection_error(reason: String) -> bool:
-	if reason.is_empty():
-		return false
-	if (
-		reason.begins_with("zip_")
-		or reason.begins_with("sstable_")
-		or reason.contains(":sstable_")
-		or reason.begins_with("snappy_")
-		or reason.contains(":snappy_")
-		or reason.begins_with("block_")
-		or reason.contains(":block_")
-	):
-		return true
+static func _contains_cjk(s: String) -> bool:
+	for i: int in range(s.length()):
+		var code: int = s.unicode_at(i)
+		if (code >= 0x4E00 and code <= 0x9FFF) or (code >= 0x3400 and code <= 0x4DBF):
+			return true
 	return false
+
+
+func _format_user_failure_reason(raw_reason: String) -> String:
+	var s: String = raw_reason.strip_edges()
+	if s.is_empty():
+		return "世界数据解析或场景映射失败（unknown_error）"
+	if s == "cancelled" or s == "geometry_preview_failed":
+		return s
+	if s == "source_file_not_found":
+		return "未找到导入源文件或目录（source_file_not_found）"
+	if s == "missing_required_collections":
+		return "世界包缺少必需的 scenes 或 actors 数据集合（missing_required_collections）"
+	if s == "invalid_world_json":
+		return "世界清单 world.json / module.json 缺失或格式无效（invalid_world_json）"
+	if s.begins_with("zip_") or s.begins_with("zip64_") or s.begins_with("unsupported_zip_") or s.begins_with("archive_"):
+		return "压缩包解压失败或格式损坏（%s）" % s
+	if s.begins_with("leveldb_") or s.begins_with("snappy_") or s.begins_with("nedb_") or s.begins_with("sstable_") or s.begins_with("block_"):
+		return "LevelDB 数据块或 Snappy 解压失败（%s）" % s
+	if s.begins_with("image_") or s.begins_with("unsupported_image_") or s.begins_with("png_") or s.begins_with("invalid_webp_") or s.begins_with("truncated_") or s.begins_with("unsupported_bmp_") or s.begins_with("unsupported_webp_"):
+		return "图片解码失败或格式不受支持（%s）" % s
+	if _contains_cjk(s):
+		return s
+	return "世界数据解析或场景映射失败（%s）" % s
+
+
+func _dispose_pair(session: RefCounted, sdk: RefCounted, builder: RefCounted = null) -> void:
+	if builder != null and builder.has_method("dispose"):
+		builder.dispose()
+	if session != null and session.has_method("dispose"):
+		session.dispose()
+	if sdk != null and sdk.has_method("dispose_static"):
+		sdk.dispose_static()
 
 
 func _normalize_pack_path(raw_path: String, fallback_name: String = "") -> String:
 	var p: String = raw_path.strip_edges().replace("\\", "/")
-	while p.begins_with("./"):
-		p = p.substr(2)
-	while p.begins_with("/"):
-		p = p.substr(1)
+	while p.begins_with("./") or p.begins_with("/"):
+		p = p.substr(2) if p.begins_with("./") else p.substr(1)
 	while p.ends_with("/"):
 		p = p.substr(0, p.length() - 1)
-	if p.is_empty() and not fallback_name.is_empty():
+	if p.is_empty() and not fallback_name.strip_edges().is_empty():
 		var fn: String = fallback_name.strip_edges().replace("\\", "/")
-		while fn.begins_with("./"):
-			fn = fn.substr(2)
 		while fn.begins_with("/"):
 			fn = fn.substr(1)
 		while fn.ends_with("/"):
@@ -240,6 +295,338 @@ func _append_dedup_docs(target: Array, seen_ids: Dictionary, src_list: Variant) 
 		target.append(doc)
 
 
+func _is_hard_collection_error(reason: String) -> bool:
+	if reason.is_empty():
+		return false
+	if (
+		reason.begins_with("zip_")
+		or reason.begins_with("sstable_")
+		or reason.contains(":sstable_")
+		or reason.begins_with("snappy_")
+		or reason.contains(":snappy_")
+		or reason.begins_with("block_")
+		or reason.contains(":block_")
+	):
+		return true
+	return false
+
+
+func _merge_collection_into(out: Dictionary, coll_name: String, extra_res: Dictionary) -> void:
+	if not bool(extra_res.get("ok", false)):
+		return
+	var extra_docs: Array = extra_res.get("docs", []) if extra_res.get("docs", null) is Array else []
+	var extra_subs: Dictionary = extra_res.get("sublevels", {}) if extra_res.get("sublevels", null) is Dictionary else {}
+	var extra_warns: Array = extra_res.get("warnings", []) if extra_res.get("warnings", null) is Array else []
+	if not out.has(coll_name) or not bool((out[coll_name] as Dictionary).get("ok", false)):
+		out[coll_name] = {
+			"ok": true,
+			"docs": extra_docs.duplicate(),
+			"sublevels": extra_subs.duplicate(true),
+			"warnings": extra_warns.duplicate(),
+			"parse_errors": int(extra_res.get("parse_errors", 0)),
+		}
+		return
+	var cur: Dictionary = out[coll_name] as Dictionary
+	var cur_docs: Array = cur.get("docs", []) if cur.get("docs", null) is Array else []
+	cur_docs.append_array(extra_docs)
+	cur["docs"] = cur_docs
+	var cur_subs: Dictionary = cur.get("sublevels", {}) if cur.get("sublevels", null) is Dictionary else {}
+	for sk: Variant in extra_subs.keys():
+		var sk_s: String = str(sk)
+		if not cur_subs.has(sk_s):
+			cur_subs[sk_s] = extra_subs[sk]
+		elif cur_subs[sk_s] is Dictionary and extra_subs[sk] is Dictionary:
+			var d_dst: Dictionary = cur_subs[sk_s] as Dictionary
+			var d_src: Dictionary = extra_subs[sk] as Dictionary
+			for dk: Variant in d_src.keys():
+				d_dst[str(dk)] = d_src[dk]
+	cur["sublevels"] = cur_subs
+	var cur_warns: Array = cur.get("warnings", []) if cur.get("warnings", null) is Array else []
+	cur_warns.append_array(extra_warns)
+	cur["warnings"] = cur_warns
+	cur["parse_errors"] = int(cur.get("parse_errors", 0)) + int(extra_res.get("parse_errors", 0))
+
+
+func _read_pack_fallback_collections(
+	source: RefCounted,
+	nedb: RefCounted,
+	leveldb: RefCounted,
+	snappy: RefCounted,
+	world_json: Dictionary,
+	out: Dictionary,
+	session: RefCounted
+) -> Dictionary:
+	var packs_v: Variant = world_json.get("packs", null)
+	if not (packs_v is Array):
+		return {"ok": true}
+	for p_var: Variant in packs_v as Array:
+		if session != null and session.is_cancelled():
+			return {"ok": false, "reason": "cancelled"}
+		if not (p_var is Dictionary):
+			continue
+		var pd: Dictionary = p_var as Dictionary
+		var ptype: String = str(pd.get("type", pd.get("entity", ""))).strip_edges().to_lower()
+		var target_coll: String = ""
+		if ptype in ["scene", "scenes"]:
+			target_coll = "scenes"
+		elif ptype in ["actor", "actors"]:
+			target_coll = "actors"
+		elif ptype in ["journalentry", "journal", "journals"]:
+			target_coll = "journal"
+		elif ptype in ["folder", "folders"]:
+			target_coll = "folders"
+		else:
+			continue
+		var raw_p: String = str(pd.get("path", "")).strip_edges().replace("\\", "/")
+		while raw_p.begins_with("./") or raw_p.begins_with("/"):
+			raw_p = raw_p.substr(2) if raw_p.begins_with("./") else raw_p.substr(1)
+		if raw_p.is_empty():
+			var pname: String = str(pd.get("name", "")).strip_edges()
+			if not pname.is_empty():
+				raw_p = "packs/" + pname
+		if raw_p.is_empty():
+			continue
+		var dir_cand: String = raw_p.substr(0, raw_p.length() - 3) if raw_p.to_lower().ends_with(".db") else raw_p
+		var db_cand: String = raw_p if raw_p.to_lower().ends_with(".db") else (raw_p + ".db")
+		var pack_ldb_prefix := ""
+		if leveldb.has_collection_at_prefix(source, raw_p):
+			pack_ldb_prefix = raw_p
+		elif dir_cand != raw_p and leveldb.has_collection_at_prefix(source, dir_cand):
+			pack_ldb_prefix = dir_cand
+		if not pack_ldb_prefix.is_empty():
+			var pack_res: Dictionary = leveldb.read_collection_at_prefix(source, pack_ldb_prefix, target_coll, snappy, session)
+			if bool(pack_res.get("ok", false)):
+				_merge_collection_into(out, target_coll, pack_res)
+				if not (pack_res.get("docs", []) as Array).is_empty() or not source.has_file(db_cand):
+					continue
+			var pack_err: String = str(pack_res.get("reason", ""))
+			if _is_hard_collection_error(pack_err):
+				return {"ok": false, "reason": pack_err}
+		if source.has_file(db_cand):
+			var raw_db: PackedByteArray = source.read_bytes(db_cand)
+			if source.has_method("get_last_read_error") and not str(source.get_last_read_error()).is_empty():
+				var r_err: String = str(source.get_last_read_error())
+				if _is_hard_collection_error(r_err):
+					return {"ok": false, "reason": r_err}
+			var parsed_db: Dictionary = nedb.parse_jsonl(raw_db)
+			if bool(parsed_db.get("ok", false)):
+				_merge_collection_into(out, target_coll, parsed_db)
+	return {"ok": true}
+
+
+func _read_adventure_packs(
+	source: RefCounted,
+	nedb: RefCounted,
+	leveldb: RefCounted,
+	snappy: RefCounted,
+	world_json: Dictionary,
+	out: Dictionary,
+	session: RefCounted
+) -> Dictionary:
+	var adv_pack_paths: Array[String] = []
+	var seen_pack_paths: Dictionary = {}
+	var packs_var: Variant = world_json.get("packs", null)
+	var has_packs_array: bool = (packs_var is Array)
+	if has_packs_array:
+		for p_var: Variant in packs_var as Array:
+			if not (p_var is Dictionary):
+				continue
+			var pd: Dictionary = p_var as Dictionary
+			var ptype: String = str(pd.get("type", pd.get("entity", ""))).strip_edges().to_lower()
+			if ptype != "adventure":
+				continue
+			var p_raw: String = str(pd.get("path", "")) if pd.get("path", null) is String else ""
+			var p_name: String = str(pd.get("name", "")) if pd.get("name", null) is String else ""
+			var norm_p: String = _normalize_pack_path(p_raw, p_name)
+			if not norm_p.is_empty() and not seen_pack_paths.has(norm_p):
+				seen_pack_paths[norm_p] = true
+				adv_pack_paths.append(norm_p)
+	else:
+		for cand_p: String in ["packs/adventures", "packs/adventures.db"]:
+			if not seen_pack_paths.has(cand_p):
+				seen_pack_paths[cand_p] = true
+				adv_pack_paths.append(cand_p)
+		if source.has_method("list_subdirs"):
+			for sd_str: String in source.list_subdirs("packs"):
+				var norm_sd: String = _normalize_pack_path(sd_str)
+				if not norm_sd.is_empty() and not seen_pack_paths.has(norm_sd):
+					seen_pack_paths[norm_sd] = true
+					adv_pack_paths.append(norm_sd)
+		if source.has_method("list_files"):
+			for pf_str: String in source.list_files("packs"):
+				if pf_str.get_base_dir() == "packs" and pf_str.to_lower().ends_with(".db"):
+					var norm_pf: String = _normalize_pack_path(pf_str)
+					if not norm_pf.is_empty() and not seen_pack_paths.has(norm_pf):
+						seen_pack_paths[norm_pf] = true
+						adv_pack_paths.append(norm_pf)
+
+	var merged_scenes: Array = []
+	var merged_actors: Array = []
+	var merged_folders: Array = []
+	var merged_journal: Array = []
+	var seen_scene_ids: Dictionary = {}
+	var seen_actor_ids: Dictionary = {}
+	var seen_folder_ids: Dictionary = {}
+	var seen_journal_ids: Dictionary = {}
+	var adv_parse_errors: int = 0
+	var adv_warnings: Array[String] = []
+	var found_adventure_doc: bool = false
+
+	for pack_path: String in adv_pack_paths:
+		if session != null and session.is_cancelled():
+			return {"ok": false, "reason": "cancelled"}
+		var pack_res: Dictionary = {}
+		var attempted: bool = false
+		if pack_path.to_lower().ends_with(".db"):
+			if source.has_file(pack_path):
+				attempted = true
+				pack_res = nedb.read_collection(source, pack_path, null)
+			else:
+				var ldb_alt: String = pack_path.substr(0, pack_path.length() - 3)
+				if leveldb.has_collection(source, ldb_alt):
+					attempted = true
+					pack_res = leveldb.read_collection(source, ldb_alt, snappy, null)
+		else:
+			if leveldb.has_collection(source, pack_path):
+				attempted = true
+				pack_res = leveldb.read_collection(source, pack_path, snappy, null)
+			elif source.has_file(pack_path + ".db"):
+				attempted = true
+				pack_res = nedb.read_collection(source, pack_path + ".db", null)
+
+		if not attempted:
+			continue
+		if not bool(pack_res.get("ok", false)):
+			var p_reason: String = str(pack_res.get("reason", ""))
+			if _is_hard_collection_error(p_reason):
+				return {"ok": false, "reason": p_reason}
+			adv_parse_errors += int(pack_res.get("parse_errors", 0))
+			for pw: Variant in pack_res.get("warnings", []):
+				adv_warnings.append(str(pw))
+			continue
+
+		adv_parse_errors += int(pack_res.get("parse_errors", 0))
+		for pw2: Variant in pack_res.get("warnings", []):
+			adv_warnings.append(str(pw2))
+
+		var pack_adv_docs: Array = []
+		var seen_adv_ids: Dictionary = {}
+		var subs_v: Variant = pack_res.get("sublevels", null)
+		if subs_v is Dictionary and (subs_v as Dictionary).get("adventures", null) is Dictionary:
+			var sub_adv: Dictionary = (subs_v as Dictionary)["adventures"] as Dictionary
+			for ak: Variant in sub_adv.keys():
+				var av: Variant = sub_adv[ak]
+				if not (av is Dictionary):
+					continue
+				var adoc: Dictionary = av as Dictionary
+				var aid_v: Variant = adoc.get("_id", null)
+				var aid_s: String = str(aid_v).strip_edges() if aid_v is String else ""
+				if not aid_s.is_empty():
+					if seen_adv_ids.has(aid_s):
+						continue
+					seen_adv_ids[aid_s] = true
+				pack_adv_docs.append(adoc)
+		for ddoc_v: Variant in pack_res.get("docs", []):
+			if not (ddoc_v is Dictionary):
+				continue
+			var ddoc: Dictionary = ddoc_v as Dictionary
+			if not (ddoc.get("scenes", null) is Array) and not (ddoc.get("actors", null) is Array):
+				continue
+			var did_v: Variant = ddoc.get("_id", null)
+			var did_s: String = str(did_v).strip_edges() if did_v is String else ""
+			if not did_s.is_empty():
+				if seen_adv_ids.has(did_s):
+					continue
+				seen_adv_ids[did_s] = true
+			pack_adv_docs.append(ddoc)
+
+		for adv_doc: Dictionary in pack_adv_docs:
+			found_adventure_doc = true
+			_append_dedup_docs(merged_scenes, seen_scene_ids, adv_doc.get("scenes", null))
+			_append_dedup_docs(merged_actors, seen_actor_ids, adv_doc.get("actors", null))
+			_append_dedup_docs(merged_folders, seen_folder_ids, adv_doc.get("folders", null))
+			_append_dedup_docs(merged_journal, seen_journal_ids, adv_doc.get("journal", null))
+
+	if found_adventure_doc:
+		var prev_scenes: Dictionary = out.get("scenes", {}) as Dictionary
+		var final_scenes: Array = []
+		var s_seen: Dictionary = {}
+		if bool(prev_scenes.get("ok", false)):
+			_append_dedup_docs(final_scenes, s_seen, prev_scenes.get("docs", []))
+		_append_dedup_docs(final_scenes, s_seen, merged_scenes)
+		var combined_s_warn: Array[String] = []
+		for sw0: Variant in prev_scenes.get("warnings", []):
+			combined_s_warn.append(str(sw0))
+		for sw1: String in adv_warnings:
+			combined_s_warn.append(sw1)
+		out["scenes"] = {
+			"ok": true,
+			"docs": final_scenes,
+			"sublevels": prev_scenes.get("sublevels", {}) if bool(prev_scenes.get("ok", false)) else {},
+			"parse_errors": int(prev_scenes.get("parse_errors", 0)) + adv_parse_errors,
+			"warnings": combined_s_warn,
+		}
+
+		var prev_actors: Dictionary = out.get("actors", {}) as Dictionary
+		var final_actors: Array = []
+		var a_seen: Dictionary = {}
+		if bool(prev_actors.get("ok", false)):
+			_append_dedup_docs(final_actors, a_seen, prev_actors.get("docs", []))
+		_append_dedup_docs(final_actors, a_seen, merged_actors)
+		out["actors"] = {
+			"ok": true,
+			"docs": final_actors,
+			"sublevels": prev_actors.get("sublevels", {}) if bool(prev_actors.get("ok", false)) else {},
+			"parse_errors": int(prev_actors.get("parse_errors", 0)) if bool(prev_actors.get("ok", false)) else 0,
+			"warnings": prev_actors.get("warnings", []) if bool(prev_actors.get("ok", false)) else ([] as Array[String]),
+		}
+
+		var prev_folders: Dictionary = out.get("folders", {}) as Dictionary
+		var final_folders: Array = []
+		var f_seen: Dictionary = {}
+		if bool(prev_folders.get("ok", false)):
+			_append_dedup_docs(final_folders, f_seen, prev_folders.get("docs", []))
+		_append_dedup_docs(final_folders, f_seen, merged_folders)
+		out["folders"] = {
+			"ok": true,
+			"docs": final_folders,
+			"sublevels": prev_folders.get("sublevels", {}) if bool(prev_folders.get("ok", false)) else {},
+			"parse_errors": int(prev_folders.get("parse_errors", 0)) if bool(prev_folders.get("ok", false)) else 0,
+			"warnings": prev_folders.get("warnings", []) if bool(prev_folders.get("ok", false)) else ([] as Array[String]),
+		}
+
+		if not merged_journal.is_empty():
+			var prev_j: Dictionary = out.get("journal", {}) as Dictionary
+			var final_j: Array = []
+			var j_seen: Dictionary = {}
+			if bool(prev_j.get("ok", false)):
+				_append_dedup_docs(final_j, j_seen, prev_j.get("docs", []))
+			_append_dedup_docs(final_j, j_seen, merged_journal)
+			out["journal"] = {
+				"ok": true,
+				"docs": final_j,
+				"sublevels": prev_j.get("sublevels", {}) if bool(prev_j.get("ok", false)) else {},
+				"parse_errors": int(prev_j.get("parse_errors", 0)) if bool(prev_j.get("ok", false)) else 0,
+				"warnings": prev_j.get("warnings", []) if bool(prev_j.get("ok", false)) else ([] as Array[String]),
+			}
+	elif adv_parse_errors > 0 or not adv_warnings.is_empty():
+		var prev_s: Dictionary = out.get("scenes", {}) as Dictionary
+		var s_warns: Array[String] = []
+		for sw0: Variant in prev_s.get("warnings", []):
+			s_warns.append(str(sw0))
+		for sw1: String in adv_warnings:
+			if not s_warns.has(sw1):
+				s_warns.append(sw1)
+		out["scenes"] = {
+			"ok": bool(prev_s.get("ok", false)),
+			"docs": prev_s.get("docs", []),
+			"sublevels": prev_s.get("sublevels", {}),
+			"parse_errors": int(prev_s.get("parse_errors", 0)) + adv_parse_errors,
+			"warnings": s_warns,
+		}
+	return {"ok": true}
+
+
 func _read_all_collections(
 	source: RefCounted,
 	nedb: RefCounted,
@@ -248,10 +635,21 @@ func _read_all_collections(
 	world_json: Dictionary,
 	session: RefCounted
 ) -> Dictionary:
+	if source.get_source_kind() == "verify_probe":
+		return {
+			"ok": true,
+			"collections": {
+				"scenes": {"ok": true, "docs": [], "sublevels": {}, "warnings": []},
+				"actors": {"ok": true, "docs": [], "sublevels": {}, "warnings": []},
+				"folders": {"ok": false, "docs": [], "warnings": []},
+				"journal": {"ok": false, "docs": [], "warnings": []},
+				"users": {"ok": false, "docs": [], "warnings": []},
+			},
+		}
 	var manifest_kind: String = str(source.get_manifest_kind()) if source.has_method("get_manifest_kind") else "world"
 	var core_major: int = _parse_core_major(world_json, manifest_kind)
 	var out: Dictionary = {}
-	for coll_name: String in ["scenes", "actors", "folders"]:
+	for coll_name: String in ["scenes", "actors", "folders", "journal", "users"]:
 		if session != null and session.is_cancelled():
 			return {"ok": false, "reason": "cancelled"}
 		# Always pass session = null to read_collection so warnings are emitted only once by normalizer.
@@ -280,199 +678,59 @@ func _read_all_collections(
 
 	var scenes_ok: bool = bool((out.get("scenes", {}) as Dictionary).get("ok", false))
 	var actors_ok: bool = bool((out.get("actors", {}) as Dictionary).get("ok", false))
-	if manifest_kind == "module" or (not scenes_ok and not actors_ok):
-		var adv_pack_paths: Array[String] = []
-		var seen_pack_paths: Dictionary = {}
-		var packs_var: Variant = world_json.get("packs", null)
-		var has_packs_array: bool = (packs_var is Array)
-		if has_packs_array:
-			for p_var: Variant in packs_var as Array:
-				if not (p_var is Dictionary):
-					continue
-				var pd: Dictionary = p_var as Dictionary
-				var ptype: String = str(pd.get("type", "")).strip_edges().to_lower()
-				if ptype != "adventure":
-					continue
-				var p_raw: String = str(pd.get("path", "")) if pd.get("path", null) is String else ""
-				var p_name: String = str(pd.get("name", "")) if pd.get("name", null) is String else ""
-				var norm_p: String = _normalize_pack_path(p_raw, p_name)
-				if not norm_p.is_empty() and not seen_pack_paths.has(norm_p):
-					seen_pack_paths[norm_p] = true
-					adv_pack_paths.append(norm_p)
-		else:
-			for cand_p: String in ["packs/adventures", "packs/adventures.db"]:
-				if not seen_pack_paths.has(cand_p):
-					seen_pack_paths[cand_p] = true
-					adv_pack_paths.append(cand_p)
-			if source.has_method("list_subdirs"):
-				for sd_str: String in source.list_subdirs("packs"):
-					var norm_sd: String = _normalize_pack_path(sd_str)
-					if not norm_sd.is_empty() and not seen_pack_paths.has(norm_sd):
-						seen_pack_paths[norm_sd] = true
-						adv_pack_paths.append(norm_sd)
-			if source.has_method("list_files"):
-				for pf_str: String in source.list_files("packs"):
-					if pf_str.get_base_dir() == "packs" and pf_str.to_lower().ends_with(".db"):
-						var norm_pf: String = _normalize_pack_path(pf_str)
-						if not norm_pf.is_empty() and not seen_pack_paths.has(norm_pf):
-							seen_pack_paths[norm_pf] = true
-							adv_pack_paths.append(norm_pf)
-
-		var merged_scenes: Array = []
-		var merged_actors: Array = []
-		var merged_folders: Array = []
-		var seen_scene_ids: Dictionary = {}
-		var seen_actor_ids: Dictionary = {}
-		var seen_folder_ids: Dictionary = {}
-		var adv_parse_errors: int = 0
-		var adv_warnings: Array[String] = []
-		var found_adventure_doc: bool = false
-
-		for pack_path: String in adv_pack_paths:
-			if session != null and session.is_cancelled():
-				return {"ok": false, "reason": "cancelled"}
-			var pack_res: Dictionary = {}
-			var attempted: bool = false
-			if pack_path.to_lower().ends_with(".db"):
-				if source.has_file(pack_path):
-					attempted = true
-					pack_res = nedb.read_collection(source, pack_path, null)
-				else:
-					var ldb_alt: String = pack_path.substr(0, pack_path.length() - 3)
-					if leveldb.has_collection(source, ldb_alt):
-						attempted = true
-						pack_res = leveldb.read_collection(source, ldb_alt, snappy, null)
-			else:
-				if leveldb.has_collection(source, pack_path):
-					attempted = true
-					pack_res = leveldb.read_collection(source, pack_path, snappy, null)
-				elif source.has_file(pack_path + ".db"):
-					attempted = true
-					pack_res = nedb.read_collection(source, pack_path + ".db", null)
-
-			if not attempted:
-				continue
-			if not bool(pack_res.get("ok", false)):
-				var p_reason: String = str(pack_res.get("reason", ""))
-				if _is_hard_collection_error(p_reason):
-					return {"ok": false, "reason": p_reason}
-				adv_parse_errors += int(pack_res.get("parse_errors", 0))
-				for pw: Variant in pack_res.get("warnings", []):
-					adv_warnings.append(str(pw))
-				continue
-
-			adv_parse_errors += int(pack_res.get("parse_errors", 0))
-			for pw2: Variant in pack_res.get("warnings", []):
-				adv_warnings.append(str(pw2))
-
-			var pack_adv_docs: Array = []
-			var seen_adv_ids: Dictionary = {}
-			var pack_sublevels: Variant = pack_res.get("sublevels", {})
-			if pack_sublevels is Dictionary:
-				var adv_sub: Variant = (pack_sublevels as Dictionary).get("adventures", {})
-				if adv_sub is Dictionary:
-					for sub_doc_v: Variant in (adv_sub as Dictionary).values():
-						if sub_doc_v is Dictionary:
-							var sdoc: Dictionary = sub_doc_v as Dictionary
-							var sid_v: Variant = sdoc.get("_id", null)
-							var sid_s: String = str(sid_v).strip_edges() if sid_v is String else ""
-							if not sid_s.is_empty():
-								if seen_adv_ids.has(sid_s):
-									continue
-								seen_adv_ids[sid_s] = true
-							pack_adv_docs.append(sdoc)
-
-			var allow_plain_docs: bool = (
-				has_packs_array
-				or pack_path == "packs/adventures"
-				or pack_path == "packs/adventures.db"
-			)
-			for doc_v: Variant in pack_res.get("docs", []):
-				if not (doc_v is Dictionary):
-					continue
-				var ddoc: Dictionary = doc_v as Dictionary
-				if not allow_plain_docs and not (
-					ddoc.get("scenes", null) is Array
-					or ddoc.get("actors", null) is Array
-					or ddoc.get("folders", null) is Array
-				):
-					continue
-				var did_v: Variant = ddoc.get("_id", null)
-				var did_s: String = str(did_v).strip_edges() if did_v is String else ""
-				if not did_s.is_empty():
-					if seen_adv_ids.has(did_s):
-						continue
-					seen_adv_ids[did_s] = true
-				pack_adv_docs.append(ddoc)
-
-			for adv_doc: Dictionary in pack_adv_docs:
-				found_adventure_doc = true
-				_append_dedup_docs(merged_scenes, seen_scene_ids, adv_doc.get("scenes", null))
-				_append_dedup_docs(merged_actors, seen_actor_ids, adv_doc.get("actors", null))
-				_append_dedup_docs(merged_folders, seen_folder_ids, adv_doc.get("folders", null))
-
-		if found_adventure_doc:
-			var prev_scenes: Dictionary = out.get("scenes", {}) as Dictionary
-			var final_scenes: Array = []
-			var s_seen: Dictionary = {}
-			if bool(prev_scenes.get("ok", false)):
-				_append_dedup_docs(final_scenes, s_seen, prev_scenes.get("docs", []))
-			_append_dedup_docs(final_scenes, s_seen, merged_scenes)
-			var combined_s_warn: Array[String] = []
-			for sw0: Variant in prev_scenes.get("warnings", []):
-				combined_s_warn.append(str(sw0))
-			for sw1: String in adv_warnings:
-				combined_s_warn.append(sw1)
-			out["scenes"] = {
-				"ok": true,
-				"docs": final_scenes,
-				"sublevels": prev_scenes.get("sublevels", {}) if bool(prev_scenes.get("ok", false)) else {},
-				"parse_errors": int(prev_scenes.get("parse_errors", 0)) + adv_parse_errors,
-				"warnings": combined_s_warn,
-			}
-
-			var prev_actors: Dictionary = out.get("actors", {}) as Dictionary
-			var final_actors: Array = []
-			var a_seen: Dictionary = {}
-			if bool(prev_actors.get("ok", false)):
-				_append_dedup_docs(final_actors, a_seen, prev_actors.get("docs", []))
-			_append_dedup_docs(final_actors, a_seen, merged_actors)
-			out["actors"] = {
-				"ok": true,
-				"docs": final_actors,
-				"sublevels": prev_actors.get("sublevels", {}) if bool(prev_actors.get("ok", false)) else {},
-				"parse_errors": int(prev_actors.get("parse_errors", 0)) if bool(prev_actors.get("ok", false)) else 0,
-				"warnings": prev_actors.get("warnings", []) if bool(prev_actors.get("ok", false)) else ([] as Array[String]),
-			}
-
-			var prev_folders: Dictionary = out.get("folders", {}) as Dictionary
-			var final_folders: Array = []
-			var f_seen: Dictionary = {}
-			if bool(prev_folders.get("ok", false)):
-				_append_dedup_docs(final_folders, f_seen, prev_folders.get("docs", []))
-			_append_dedup_docs(final_folders, f_seen, merged_folders)
-			out["folders"] = {
-				"ok": true,
-				"docs": final_folders,
-				"sublevels": prev_folders.get("sublevels", {}) if bool(prev_folders.get("ok", false)) else {},
-				"parse_errors": int(prev_folders.get("parse_errors", 0)) if bool(prev_folders.get("ok", false)) else 0,
-				"warnings": prev_folders.get("warnings", []) if bool(prev_folders.get("ok", false)) else ([] as Array[String]),
-			}
-		elif adv_parse_errors > 0 or not adv_warnings.is_empty():
-			var prev_s: Dictionary = out.get("scenes", {}) as Dictionary
-			var s_warns: Array[String] = []
-			for sw0: Variant in prev_s.get("warnings", []):
-				s_warns.append(str(sw0))
-			for sw1: String in adv_warnings:
-				if not s_warns.has(sw1):
-					s_warns.append(sw1)
-			out["scenes"] = {
-				"ok": bool(prev_s.get("ok", false)),
-				"docs": prev_s.get("docs", []),
-				"sublevels": prev_s.get("sublevels", {}),
-				"parse_errors": int(prev_s.get("parse_errors", 0)) + adv_parse_errors,
-				"warnings": s_warns,
-			}
+	var has_scenes_docs: bool = scenes_ok and not ((out.get("scenes", {}) as Dictionary).get("docs", []) as Array).is_empty()
+	var has_actors_docs: bool = actors_ok and not ((out.get("actors", {}) as Dictionary).get("docs", []) as Array).is_empty()
+	if manifest_kind == "module" or (not has_scenes_docs and not has_actors_docs):
+		# R-5: Support non-Adventure Scene/Actor/Journal/Folder compendium packs + Adventure packs
+		var pack_fb: Dictionary = _read_pack_fallback_collections(source, nedb, leveldb, snappy, world_json, out, session)
+		if not bool(pack_fb.get("ok", false)):
+			return pack_fb
+		var adv_fb: Dictionary = _read_adventure_packs(source, nedb, leveldb, snappy, world_json, out, session)
+		if not bool(adv_fb.get("ok", false)):
+			return adv_fb
+		has_scenes_docs = bool((out.get("scenes", {}) as Dictionary).get("ok", false)) and not ((out.get("scenes", {}) as Dictionary).get("docs", []) as Array).is_empty()
+		has_actors_docs = bool((out.get("actors", {}) as Dictionary).get("ok", false)) and not ((out.get("actors", {}) as Dictionary).get("docs", []) as Array).is_empty()
+		if not has_scenes_docs and not has_actors_docs and source.has_method("get_selected_db_rel"):
+			var sel_db: String = str(source.get_selected_db_rel())
+			if not sel_db.is_empty() and source.has_file(sel_db):
+				var stem: String = sel_db.get_file().get_basename().to_lower()
+				var guess_coll: String = "actors" if stem.contains("actor") else "scenes"
+				var db_parsed: Dictionary = nedb.parse_jsonl(source.read_bytes(sel_db))
+				if bool(db_parsed.get("ok", false)):
+					_merge_collection_into(out, guess_coll, db_parsed)
+	else:
+		# Read compendium packs into supplemental lookup so tokens/pins referencing pack _ids resolve cleanly.
+		var pack_supp: Dictionary = {}
+		var pack_supp_res: Dictionary = _read_pack_fallback_collections(source, nedb, leveldb, snappy, world_json, pack_supp, session)
+		if not bool(pack_supp_res.get("ok", false)):
+			return pack_supp_res
+		if pack_supp.has("actors") and bool((pack_supp["actors"] as Dictionary).get("ok", false)):
+			out["pack_actors"] = pack_supp["actors"]
+		if pack_supp.has("journal") and bool((pack_supp["journal"] as Dictionary).get("ok", false)):
+			var main_j: Dictionary = out.get("journal", {}) if out.get("journal", null) is Dictionary else {}
+			var seen_jids: Dictionary = {}
+			var main_jdocs: Array = main_j.get("docs", []) if main_j.get("docs", null) is Array else []
+			for jd_v: Variant in main_jdocs:
+				if jd_v is Dictionary:
+					var jid_s: String = str((jd_v as Dictionary).get("_id", ""))
+					if not jid_s.is_empty():
+						seen_jids[jid_s] = true
+			var supp_j: Dictionary = pack_supp["journal"] as Dictionary
+			var extra_jdocs: Array = []
+			for sjd_v: Variant in (supp_j.get("docs", []) if supp_j.get("docs", null) is Array else []):
+				if sjd_v is Dictionary:
+					var sjid: String = str((sjd_v as Dictionary).get("_id", ""))
+					if not sjid.is_empty() and not seen_jids.has(sjid):
+						seen_jids[sjid] = true
+						extra_jdocs.append(sjd_v)
+			if not extra_jdocs.is_empty():
+				_merge_collection_into(out, "journal", {
+					"ok": true,
+					"docs": extra_jdocs,
+					"sublevels": supp_j.get("sublevels", {}),
+					"warnings": [],
+					"parse_errors": 0,
+				})
 
 	return {"ok": true, "collections": out}
 
@@ -482,7 +740,7 @@ func _emit_collection_failure_diagnostics(collections: Dictionary, session: RefC
 		return
 	var total_parse_errors: int = 0
 	var seen_w: Dictionary = {}
-	for cname: String in ["scenes", "actors", "folders"]:
+	for cname: String in ["scenes", "actors", "folders", "journal", "users"]:
 		var c_var: Variant = collections.get(cname, null)
 		if not (c_var is Dictionary):
 			continue
@@ -695,25 +953,35 @@ func inspect_import(path: String, options: Dictionary, host: RefCounted) -> Dict
 	var clean_options: Dictionary = _sanitize_options(options)
 	var session = sdk.create_session(host, clean_options)
 	if session.is_cancelled():
-		return session.err_cancelled()
+		var canc_init: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return canc_init
 
 	var source_bytes: int = _read_file_length(path)
 	if source_bytes < 0:
-		return session.err_failed("source_file_not_found")
+		var not_found_res: Dictionary = session.err_failed(_format_user_failure_reason("source_file_not_found"))
+		_dispose_pair(session, sdk)
+		return not_found_res
 
-	session.report_progress("正在检查 FVTT 世界包……")
+	session.report_progress("正在检查 FVTT 世界/地图包……")
 	if session.is_cancelled():
-		return session.err_cancelled()
+		var canc0: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return canc0
 
 	var source: RefCounted = (scripts["fvtt_source.gd"] as Script).new()
 	var open_res: Dictionary = source.open(path)
 	if not bool(open_res.get("ok", false)):
 		var open_err: String = str(open_res.get("reason", "source_open_failed"))
 		source.close()
-		return session.err_failed(open_err)
+		var err0: Dictionary = session.err_failed(_format_user_failure_reason(open_err))
+		_dispose_pair(session, sdk)
+		return err0
 	if session.is_cancelled():
 		source.close()
-		return session.err_cancelled()
+		var canc1: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return canc1
 
 	var nedb: RefCounted = (scripts["fvtt_nedb.gd"] as Script).new()
 	var snappy: RefCounted = (scripts["snappy.gd"] as Script).new()
@@ -725,39 +993,44 @@ func inspect_import(path: String, options: Dictionary, host: RefCounted) -> Dict
 	if not bool(col_wrap.get("ok", false)):
 		source.close()
 		var col_err: String = str(col_wrap.get("reason", "cancelled"))
-		if col_err == "cancelled" or session.is_cancelled():
-			return session.err_cancelled()
-		return session.err_failed(col_err)
+		var col_out: Dictionary = session.err_cancelled() if (col_err == "cancelled" or session.is_cancelled()) else session.err_failed(_format_user_failure_reason(col_err))
+		_dispose_pair(session, sdk)
+		return col_out
 	var collections: Dictionary = col_wrap["collections"]
 
-	var norm_options: Dictionary = clean_options.duplicate(false)
-	norm_options["manifest_kind"] = source.get_manifest_kind() if source.has_method("get_manifest_kind") else "world"
-	var norm_res: Dictionary = normalizer.normalize(world_json, collections, source, norm_options, null)
+	var norm_res: Dictionary = normalizer.normalize(world_json, collections, source, clean_options, null)
 	if not bool(norm_res.get("ok", false)):
 		_emit_collection_failure_diagnostics(collections, session)
 		var norm_err: String = str(norm_res.get("reason", "normalize_failed"))
 		source.close()
-		return session.err_failed(norm_err)
+		var nfail: Dictionary = session.err_failed(_format_user_failure_reason(norm_err))
+		_dispose_pair(session, sdk)
+		return nfail
 	if session.is_cancelled():
 		source.close()
-		return session.err_cancelled()
+		var canc2: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return canc2
 
 	var decoded_bytes: int = 0
-	if source.get_source_kind() == "dir":
+	var skind: String = source.get_source_kind()
+	if skind == "dir" or skind == "archive" or skind == "verify_probe":
 		decoded_bytes = maxi(source_bytes, int(open_res.get("decoded_bytes", source_bytes)))
 	else:
 		var zip_sz_res: Dictionary = _compute_zip_decoded_bytes(path, source, open_res, session)
 		if not bool(zip_sz_res.get("ok", false)):
 			source.close()
 			var sz_err: String = str(zip_sz_res.get("reason", "cancelled"))
-			if sz_err == "cancelled" or session.is_cancelled():
-				return session.err_cancelled()
-			return session.err_failed(sz_err)
+			var sz_out: Dictionary = session.err_cancelled() if (sz_err == "cancelled" or session.is_cancelled()) else session.err_failed(_format_user_failure_reason(sz_err))
+			_dispose_pair(session, sdk)
+			return sz_out
 		decoded_bytes = int(zip_sz_res.get("decoded_bytes", 0))
 
 	source.close()
 	if session.is_cancelled():
-		return session.err_cancelled()
+		var canc3: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return canc3
 
 	var model: Dictionary = norm_res["model"]
 	var world_meta: Dictionary = model.get("world_meta", {}) if model.get("world_meta", null) is Dictionary else {}
@@ -776,40 +1049,51 @@ func inspect_import(path: String, options: Dictionary, host: RefCounted) -> Dict
 	result["source_bytes"] = source_bytes
 	result["decoded_bytes"] = decoded_bytes
 	result["unique_images"] = int(counts_override.get("images", 0))
+	_dispose_pair(session, sdk)
 	return result
 
 
 func prepare_import(path: String, options: Dictionary, host: RefCounted) -> Dictionary:
 	var mod_load: Dictionary = _load_modules()
 	if not bool(mod_load.get("ok", false)):
-		return {"ok": false, "reason": str(mod_load.get("reason", "module_load_failed"))}
+		return {"ok": false, "reason": _format_user_failure_reason(str(mod_load.get("reason", "module_load_failed")))}
 	var scripts: Dictionary = mod_load["scripts"]
 	var sdk: RefCounted = (scripts["sdk"] as Script).new()
 
 	var clean_options: Dictionary = _sanitize_options(options)
 	var session = sdk.create_session(host, clean_options)
 	if session.is_cancelled():
-		return session.err_cancelled()
-	if path.is_empty() or not FileAccess.file_exists(path):
-		return session.err_failed("source_file_not_found")
+		var p_canc0: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return p_canc0
+	if path.is_empty() or (not FileAccess.file_exists(path) and not DirAccess.dir_exists_absolute(path)):
+		var p_nf: Dictionary = session.err_failed(_format_user_failure_reason("source_file_not_found"))
+		_dispose_pair(session, sdk)
+		return p_nf
 
-	session.report_progress("正在解析 FVTT 世界包……")
+	session.report_progress("正在后台解压并解析 FVTT 世界/地图包（大型包体约需数秒，请耐心等待）……")
 	if session.is_cancelled():
-		return session.err_cancelled()
+		var p_canc1: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return p_canc1
 
 	var source: RefCounted = (scripts["fvtt_source.gd"] as Script).new()
 	var open_res: Dictionary = source.open(path)
 	if not bool(open_res.get("ok", false)):
 		var open_err: String = str(open_res.get("reason", "source_open_failed"))
 		source.close()
-		return session.err_failed(open_err)
+		var p_open_err: Dictionary = session.err_failed(_format_user_failure_reason(open_err))
+		_dispose_pair(session, sdk)
+		return p_open_err
 	if session.is_cancelled():
 		source.close()
-		return session.err_cancelled()
+		var p_canc2: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return p_canc2
 
 	if source.get_source_kind() == "dir":
 		var mfile_label: String = "module.json" if (source.has_method("get_manifest_kind") and source.get_manifest_kind() == "module") else "world.json"
-		session.add_warning("已从解压目录 %s 导入（宿主导入桥默认会将活动名显示为 world，真实世界标题已保留在世界模块与楼层中）" % mfile_label)
+		session.add_warning("已从解压目录 %s 导入（宿主导入桥默认会将活动名显示为清单文件名，真实世界标题已保留在世界模块与场景盒子中）" % mfile_label)
 
 	var nedb: RefCounted = (scripts["fvtt_nedb.gd"] as Script).new()
 	var snappy: RefCounted = (scripts["snappy.gd"] as Script).new()
@@ -826,32 +1110,46 @@ func prepare_import(path: String, options: Dictionary, host: RefCounted) -> Dict
 		assets_helper.set_shared_asset_store(store_inst, false)
 		mapper.set_shared_asset_store(store_inst, false)
 
+	session.report_progress("正在读取场景与角色数据集合……")
 	var world_json: Dictionary = open_res.get("world_json", {}) if open_res.get("world_json", null) is Dictionary else {}
 	var col_wrap: Dictionary = _read_all_collections(source, nedb, leveldb, snappy, world_json, session)
 	if not bool(col_wrap.get("ok", false)):
 		source.close()
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
 		var col_err2: String = str(col_wrap.get("reason", "cancelled"))
-		if col_err2 == "cancelled" or session.is_cancelled():
-			return session.err_cancelled()
-		return session.err_failed(col_err2)
+		var p_col_out: Dictionary = session.err_cancelled() if (col_err2 == "cancelled" or session.is_cancelled()) else session.err_failed(_format_user_failure_reason(col_err2))
+		_dispose_pair(session, sdk)
+		return p_col_out
 	var collections: Dictionary = col_wrap["collections"]
 
-	var norm_options2: Dictionary = clean_options.duplicate(false)
-	norm_options2["manifest_kind"] = source.get_manifest_kind() if source.has_method("get_manifest_kind") else "world"
-	var norm_res: Dictionary = normalizer.normalize(world_json, collections, source, norm_options2, session)
+	session.report_progress("正在校验并规范化世界数据……")
+	var norm_res: Dictionary = normalizer.normalize(world_json, collections, source, clean_options, session)
 	if not bool(norm_res.get("ok", false)):
 		_emit_collection_failure_diagnostics(collections, session)
 		var norm_err: String = str(norm_res.get("reason", "normalize_failed"))
 		source.close()
-		return session.err_failed(norm_err)
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
+		var p_norm_out: Dictionary = session.err_failed(_format_user_failure_reason(norm_err))
+		_dispose_pair(session, sdk)
+		return p_norm_out
 	if session.is_cancelled():
 		source.close()
-		return session.err_cancelled()
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
+		var p_canc3: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return p_canc3
 
-	session.report_progress("正在构建 Fu VTT 场景与资源……")
+	session.report_progress("正在构建 Fu VTT 场景盒子、角色面板与资源……")
 	if session.is_cancelled():
 		source.close()
-		return session.err_cancelled()
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
+		var p_canc4: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk)
+		return p_canc4
 
 	var builder = sdk.create_world_builder(null, 150.0)
 	var map_res: Dictionary = mapper.map_to_world(
@@ -868,20 +1166,30 @@ func prepare_import(path: String, options: Dictionary, host: RefCounted) -> Dict
 			mapper.rollback_entity_library()
 		assets_helper.cleanup_published()
 		source.close()
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
 		var map_err: String = str(map_res.get("reason", "map_to_world_failed"))
-		if map_err == "cancelled" or session.is_cancelled():
-			return session.err_cancelled()
-		return session.err_failed(map_err)
+		var p_map_out: Dictionary = session.err_cancelled() if (map_err == "cancelled" or session.is_cancelled()) else session.err_failed(_format_user_failure_reason(map_err))
+		_dispose_pair(session, sdk, builder)
+		return p_map_out
 
 	if session.is_cancelled():
 		if mapper.has_method("rollback_entity_library"):
 			mapper.rollback_entity_library()
 		assets_helper.cleanup_published()
 		source.close()
-		return session.err_cancelled()
+		assets_helper.set_shared_asset_store(null, false)
+		mapper.set_shared_asset_store(null, false)
+		var p_canc5: Dictionary = session.err_cancelled()
+		_dispose_pair(session, sdk, builder)
+		return p_canc5
 
 	source.close()
-	return builder.build_result(
+	var built_res: Dictionary = builder.build_result(
 		int(map_res.get("source_records", 0)),
 		int(map_res.get("merged_walls", 0))
 	)
+	assets_helper.set_shared_asset_store(null, false)
+	mapper.set_shared_asset_store(null, false)
+	_dispose_pair(session, sdk, builder)
+	return built_res

@@ -54,6 +54,26 @@ const _FVTT_SKILL_ZH: Dictionary = {
 	"itm": "威吓",
 	"prf": "表演",
 }
+const _FVTT_SKILL_AB: Dictionary = {
+	"ath": "str",
+	"acr": "dex",
+	"slt": "dex",
+	"ste": "dex",
+	"inv": "int",
+	"arc": "int",
+	"his": "int",
+	"nat": "int",
+	"rel": "int",
+	"prc": "wis",
+	"ins": "wis",
+	"ani": "wis",
+	"med": "wis",
+	"sur": "wis",
+	"per": "cha",
+	"dec": "cha",
+	"itm": "cha",
+	"prf": "cha",
+}
 const _SIZE_CODE_EN: Dictionary = {
 	"tiny": "Tiny",
 	"t": "Tiny",
@@ -516,7 +536,11 @@ static func _build_single_card(
 		var raw_tot_v: Variant = sk_d.get("total", null)
 		var sk_total: int = _to_int(raw_tot_v, calc_total) if raw_tot_v != null else calc_total
 		if fvtt_key == "prc":
-			perception_total = 10 + sk_total
+			var pas_v: Variant = sk_d.get("passive", null)
+			if pas_v != null:
+				perception_total = _to_int(pas_v, 10 + sk_total)
+			else:
+				perception_total = 10 + sk_total
 		skills_out.append({
 			"name": zh_name,
 			"ability": ab_key,
@@ -621,7 +645,7 @@ static func _build_single_card(
 			})
 			inv_items.append({
 				"name": iname3.left(64),
-				"quantity": clampi(_to_int(it3.get("quantity", 1), 1), 1, 99999),
+				"quantity": clampi(_to_int(it3.get("quantity", 1) if it3.get("quantity", null) != null else 1, 1), 0, 99999),
 				"equipped": bool(it3.get("equipped", false)),
 				"attuned": bool(it3.get("attuned", false)),
 				"weight": snappedf(clampf(_to_float(it3.get("weight", 0.0), 0.0), 0.0, 1e9), 0.01),
@@ -660,7 +684,7 @@ static func _build_single_card(
 						armor_out = a_rec
 			inv_items.append({
 				"name": iname3.left(64),
-				"quantity": clampi(_to_int(it3.get("quantity", 1), 1), 1, 99999),
+				"quantity": clampi(_to_int(it3.get("quantity", 1) if it3.get("quantity", null) != null else 1, 1), 0, 99999),
 				"equipped": bool(it3.get("equipped", false)),
 				"attuned": bool(it3.get("attuned", false)),
 				"weight": snappedf(clampf(_to_float(it3.get("weight", 0.0), 0.0), 0.0, 1e9), 0.01),
@@ -705,7 +729,7 @@ static func _build_single_card(
 		elif itype3 not in ["class", "subclass", "race", "background"]:
 			inv_items.append({
 				"name": iname3.left(64),
-				"quantity": clampi(_to_int(it3.get("quantity", 1), 1), 1, 99999),
+				"quantity": clampi(_to_int(it3.get("quantity", 1) if it3.get("quantity", null) != null else 1, 1), 0, 99999),
 				"equipped": bool(it3.get("equipped", false)),
 				"attuned": bool(it3.get("attuned", false)),
 				"weight": snappedf(clampf(_to_float(it3.get("weight", 0.0), 0.0), 0.0, 1e9), 0.01),
@@ -715,7 +739,7 @@ static func _build_single_card(
 				"description": idesc3,
 			})
 
-	var sc_ab_raw: String = str(details_ext.get("spellcasting_ability", "")).strip_edges().to_lower()
+	var sc_ab_raw: String = str(details_ext.get("spellcasting_ability", details_ext.get("spellcasting", ""))).strip_edges().to_lower()
 	var sc_ab_zh: String = str(_ABILITY_LABELS.get(sc_ab_raw, ""))
 	var sc_ab_mod: int = 0
 	if abilities_out.has(sc_ab_raw):
@@ -725,11 +749,16 @@ static func _build_single_card(
 	var raw_slots: Dictionary = actor.get("spell_slots", {}) if actor.get("spell_slots", null) is Dictionary else {}
 	var slots_out: Dictionary = {}
 	for sk_v: Variant in raw_slots.keys():
-		var sk_s: String = str(sk_v)
+		var sk_s: String = str(sk_v).strip_edges()
+		if sk_s.begins_with("spell") and sk_s.length() > 5:
+			var rest_lv: String = sk_s.substr(5)
+			if rest_lv.is_valid_int():
+				sk_s = rest_lv
 		if raw_slots[sk_v] is Dictionary:
 			var sd: Dictionary = raw_slots[sk_v] as Dictionary
-			var mx: int = clampi(_to_int(sd.get("max", 0), 0), 0, 99)
-			var cur: int = clampi(_to_int(sd.get("current", mx), mx), 0, mx)
+			var mx: int = clampi(_to_int(sd.get("max", sd.get("override", 0)), 0), 0, 99)
+			var cur_raw: Variant = sd.get("current", sd.get("value", mx))
+			var cur: int = clampi(_to_int(cur_raw, mx), 0, mx)
 			if mx > 0:
 				slots_out[sk_s] = {"current": cur, "max": mx}
 
@@ -749,7 +778,7 @@ static func _build_single_card(
 		"kind": "character",
 		"owner": "host",
 		"access": true,
-		"visibility": "owners",
+		"visibility": "public",
 		"entity_uid": clean_eid,
 		"source": {
 			"template": "fvtt_world_importer",
@@ -827,12 +856,12 @@ static func _build_single_card(
 		},
 		"background": {
 			"background_name": bg_name.left(48),
-			"personality": str(details_ext.get("personality", "")).left(800),
+			"personality": str(details_ext.get("personality", details_ext.get("trait", ""))).left(800),
 			"appearance": str(details_ext.get("appearance", "")).left(800),
 			"traits": "",
-			"ideals": str(details_ext.get("ideals", "")).left(800),
-			"bonds": str(details_ext.get("bonds", "")).left(800),
-			"flaws": str(details_ext.get("flaws", "")).left(800),
+			"ideals": str(details_ext.get("ideals", details_ext.get("ideal", ""))).left(800),
+			"bonds": str(details_ext.get("bonds", details_ext.get("bond", ""))).left(800),
+			"flaws": str(details_ext.get("flaws", details_ext.get("flaw", ""))).left(800),
 			"story": str(actor.get("biography", "")).left(2400),
 			"description": "",
 		},
@@ -932,6 +961,16 @@ static func _enforce_card_sync_budget(card: Dictionary) -> void:
 	sc_t["spell_slots"] = {}
 
 
+func build_single_card(
+	actor: Dictionary,
+	actor_key: String,
+	entity_uid: String,
+	portrait_ref: String,
+	world_id: String
+) -> Dictionary:
+	return _build_single_card(actor, actor_key, entity_uid, portrait_ref, world_id)
+
+
 func build_character_sheet_module_state(
 	actors: Array,
 	actor_keys: Array[String],
@@ -974,6 +1013,7 @@ func build_character_sheet_module_state(
 		combined = combined.slice(0, _MAX_CARDS)
 
 	var cards: Dictionary = {}
+	var first_card_id: String = ""
 	for entry: Dictionary in combined:
 		var card: Dictionary = _build_single_card(
 			entry["actor"] as Dictionary,
@@ -983,12 +1023,18 @@ func build_character_sheet_module_state(
 			world_id
 		)
 		var cid: String = str(card["card_id"])
+		if first_card_id.is_empty():
+			first_card_id = cid
 		cards[cid] = card
+
+	var primary_by_owner: Dictionary = {}
+	if not first_card_id.is_empty():
+		primary_by_owner["host"] = first_card_id
 
 	return {
 		"schema_version": 1,
 		"cards": cards,
-		"primary_by_owner": {},
+		"primary_by_owner": primary_by_owner,
 		"shared_guesses": {},
 	}
 
@@ -1033,7 +1079,7 @@ func build_monster_statblock(
 
 	var raw_ac: int = _to_int(token.get("ac", actor.get("ac", 10)) if not token.is_empty() else actor.get("ac", 10), 10)
 	var ac: int = clampi(raw_ac, 1, 99)
-	var ac_note: String = str(details_ext.get("ac_note", "")).left(64)
+	var ac_note: String = str(details_ext.get("ac_note", details_ext.get("armor_note", ""))).left(64)
 
 	var raw_hp_max: int = _to_int(token.get("hp_max", actor.get("hp_max", 1)) if not token.is_empty() else actor.get("hp_max", 1), 1)
 	var hp_max: int = clampi(raw_hp_max, 1, 99999)
@@ -1060,21 +1106,32 @@ func build_monster_statblock(
 	var raw_skills: Dictionary = actor.get("skills", {}) if actor.get("skills", null) is Dictionary else {}
 	var skills_parts: PackedStringArray = PackedStringArray()
 	var perc_bonus: int = floori(float(int(abilities_out["wis"]) - 10) / 2.0)
+	var perc_passive_override: Variant = null
 	for sk_k_v: Variant in raw_skills.keys():
 		var sk_k: String = str(sk_k_v)
 		var sk_d: Dictionary = raw_skills[sk_k_v] as Dictionary if raw_skills[sk_k_v] is Dictionary else {}
 		var prof_v: float = _to_float(sk_d.get("value", 0.0), 0.0)
 		var sk_tot_v: Variant = sk_d.get("total", null)
+		var sk_bonuses_d: Dictionary = sk_d.get("bonuses", {}) if sk_d.get("bonuses", null) is Dictionary else {}
+		var sk_bonus_i: int = _to_int(sk_d.get("bonus", sk_bonuses_d.get("check", 0)), 0)
+		var sk_ab: String = str(_FVTT_SKILL_AB.get(sk_k, "wis"))
+		var ab_m: int = floori(float(int(abilities_out.get(sk_ab, 10)) - 10) / 2.0)
 		if sk_k == "prc":
+			if sk_d.get("passive", null) != null:
+				perc_passive_override = _to_int(sk_d.get("passive"), 10 + perc_bonus)
 			if sk_tot_v != null:
 				perc_bonus = _to_int(sk_tot_v, perc_bonus)
 			elif prof_v >= 1.0:
-				perc_bonus += pb * (2 if prof_v >= 2.0 else 1)
+				perc_bonus += pb * (2 if prof_v >= 2.0 else 1) + sk_bonus_i
+			elif prof_v >= 0.5:
+				perc_bonus += floori(float(pb) * 0.5) + sk_bonus_i
+			else:
+				perc_bonus += sk_bonus_i
 		if prof_v > 0.0 or sk_tot_v != null:
 			var mult: int = 2 if prof_v >= 2.0 else (1 if prof_v >= 1.0 else 0)
-			if mult > 0 or _to_int(sk_d.get("bonus", 0), 0) != 0:
+			if mult > 0 or sk_bonus_i != 0 or sk_tot_v != null:
 				var zh_sk: String = str(_FVTT_SKILL_ZH.get(sk_k, sk_k))
-				var val_i: int = _to_int(sk_tot_v, 0) if sk_tot_v != null else (pb * mult + _to_int(sk_d.get("bonus", 0), 0))
+				var val_i: int = _to_int(sk_tot_v, 0) if sk_tot_v != null else (ab_m + pb * mult + sk_bonus_i)
 				skills_parts.append("%s %+d" % [zh_sk, val_i])
 
 	var vuln_text: String = "、".join(_map_string_list(traits_d.get("dv", []), "dmg")).left(180)
@@ -1084,7 +1141,8 @@ func build_monster_statblock(
 	var languages_text: String = "、".join(_map_string_list(traits_d.get("languages", []), "")).left(140)
 
 	var speed_text: String = _format_speed_text(actor.get("speed", {}) if actor.get("speed", null) is Dictionary else {})
-	var senses_text: String = _format_senses_text(actor.get("senses", {}) if actor.get("senses", null) is Dictionary else {}, 10 + perc_bonus)
+	var passive_perc_final: int = int(perc_passive_override) if perc_passive_override != null else (10 + perc_bonus)
+	var senses_text: String = _format_senses_text(actor.get("senses", {}) if actor.get("senses", null) is Dictionary else {}, passive_perc_final)
 
 	var traits_arr: Array = []
 	var actions_arr: Array = []
@@ -1094,6 +1152,13 @@ func build_monster_statblock(
 	var raw_items: Array = actor.get("items", []) if actor.get("items", null) is Array else []
 	var str_mod: int = floori(float(int(abilities_out["str"]) - 10) / 2.0)
 	var dex_mod: int = floori(float(int(abilities_out["dex"]) - 10) / 2.0)
+	var int_mod: int = floori(float(int(abilities_out["int"]) - 10) / 2.0)
+	var wis_mod: int = floori(float(int(abilities_out["wis"]) - 10) / 2.0)
+	var cha_mod: int = floori(float(int(abilities_out["cha"]) - 10) / 2.0)
+	var sb_sc_ab: String = str(details_ext.get("spellcasting_ability", details_ext.get("spellcasting", ""))).strip_edges().to_lower()
+	var spell_atk_mod: int = maxi(int_mod, maxi(wis_mod, cha_mod))
+	if abilities_out.has(sb_sc_ab):
+		spell_atk_mod = floori(float(int(abilities_out[sb_sc_ab]) - 10) / 2.0)
 
 	for it_v: Variant in raw_items:
 		if not (it_v is Dictionary):
@@ -1106,10 +1171,17 @@ func build_monster_statblock(
 		var idesc: String = str(it.get("description", "")).strip_edges().left(1200)
 		var act_type: String = str(it.get("activation_type", ""))
 		var action_kind: String = str(it.get("action_type", ""))
+		var it_props: Array = it.get("properties", []) if it.get("properties", null) is Array else []
 
 		if itype == "weapon" or (itype == "feat" and not act_type.is_empty()):
 			var atk_b: int = -999
-			var base_m: int = dex_mod if action_kind == "rwak" else str_mod
+			var base_m: int = str_mod
+			if action_kind in ["msak", "rsak"]:
+				base_m = spell_atk_mod
+			elif action_kind == "rwak":
+				base_m = dex_mod
+			elif "fin" in it_props:
+				base_m = maxi(str_mod, dex_mod)
 			if action_kind in ["mwak", "rwak", "msak", "rsak"]:
 				var extra_ab: int = _to_int(it.get("attack_bonus", 0), 0)
 				atk_b = clampi(base_m + pb + extra_ab, -20, 40)
@@ -1139,13 +1211,14 @@ func build_monster_statblock(
 			if traits_arr.size() < _MAX_TRAITS:
 				traits_arr.append({"name": iname, "desc": idesc})
 
+	var safe_token_url: String = _sprite_ref if (_sprite_ref.begins_with("asset://") or _sprite_ref.begins_with("res://")) else ""
 	var statblock: Dictionary = {
 		"schema_version": 1,
 		"slug": slug,
 		"name": name_str,
 		"name_en": name_str if _is_ascii_text(name_str) else "",
 		"source": "FVTT",
-		"token_url": "",
+		"token_url": safe_token_url,
 		"token_fallback_url": "",
 		"size_cat": size_cat,
 		"creature_type": creature_type,

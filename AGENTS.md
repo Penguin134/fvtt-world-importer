@@ -1,72 +1,55 @@
-# 插件开发规范（`fvtt-world-importer`）
+# `fvtt-world-importer` 开发协作路由（AGENTS）
 
-> 本插件由 `python shared/tools/fuvtt_cli.py init fvtt-world-importer` 初始化，面向 Fu vtt 现役 `Practice` 主线提供 Foundry VTT（FVTT）世界包导入能力。
+本仓库为 Fu vtt（`Practice` 主线，`fus.session-plugin.v1`，`host_api = 1`）的 Foundry VTT 世界与冒险模组导入插件（清单 ID `fvtt_world_importer`，当前版本 `0.4.0`）。本文件仅提供目录索引、红线不变量与常用命令；详细规格请按需阅读 `docs/`。
 
-## 1. 业务目标与适用范围
+## 1. 目录结构与打包边界
 
-- **插件目录名**：`fvtt-world-importer`（目录使用 `kebab-case`）
-- **清单插件 ID**：`fvtt_world_importer`（`plugin.json` 中 `id` 匹配 `^[a-z][a-z0-9_]{0,63}$`）
-- **核心目标**：支持从 `.zip` 归档或已解压 FVTT 世界目录中的 `world.json` 两种输入来源导入通用 FVTT 世界包（v9–v14 NeDB/LevelDB），在 Fu vtt 中创建对应场景（地板/图层/底图/墙体门窗/照明/棋子）、角色卡资源与怪物资源（当前范围不包含法术与装备资源）。
-- **目标宿主契约**：现役 `Practice` 主线（Steam Playtest），会话导入插件（`schema: "fus.session-plugin.v1"`、`scope: "session"`、`host_api: 1`）。严禁混用早期 `FUS-F2` 原型分支（`f2.feature_plugin.v1`）接口。
+- `plugin.json`：插件清单（7 项 `import_extensions`、6 项 `settings`、4 语种 `localization`）。
+- `entry.gd` + `src/*.gd`：9 个运行时纯 GDScript 脚本（`extends RefCounted`）。
+- `assets/`：运行时静态资源目录。
+- `docs/`：面向开发者与智能体的技术文档及演进规划（**不打进发布包**）。
+- `tests/`：本插件专属单元测试、对抗测试与 4 层 E2E 测试套件（**不打进发布包**）。
+- `README.md`：面向跑团玩家与主持人的安装使用说明（**不打进发布包**）。
 
-## 2. 目录结构、打包排除与防腐层 SDK 规范
+> `fuvtt-forge` 的 `validator.py` / `packager.py` 自动排除顶层 `docs/`、`tests/`、隐藏路径及 `AGENTS.md` / `README.md` / `.gitkeep`，确保发布 `.zip` / `.fup` 仅含运行时文件与自动内嵌的 `lib/fu_sdk/`。
 
-- `plugin.json`：遵循 `fus.session-plugin.v1` 契约的插件清单（UTF-8 无 BOM，`<= 128 KiB`）；`settings`（仅允许 `"string"` 与 `"bool"` 类型）与 `import_extensions`（`["zip", "json"]`）均为硬必填数组。
-- `entry.gd`：继承 `RefCounted` 的插件入口，暴露 `inspect_import(path, options, host)` 与 `prepare_import(path, options, host)`；禁止使用 `preload()`，通过 `(get_script() as Script).resource_path.get_base_dir()` 动态加载 `lib/fu_sdk/v1.gd`（开发态自动回退至 `../../shared/sdk/fu_sdk/v1.gd`）。
-- `src/`：存放拆分的纯 GDScript 解析器与映射子脚本（通过相对路径 `load()` 加载，禁止 `preload()`）。
-- `assets/`：存放插件自带静态资源（如需）。
-- **打包排除与后续里程碑文件落位铁律（`packager.py` / `validator.py` `is_runtime_file()`）**：
-  - `validator.py` / `packager.py` 仅排除路径段为 `__pycache__` 或以 `.` 开头的条目、`.pyc`/`.pyo` 文件，以及精确文件名 `AGENTS.md`、`README.md`、`.gitkeep`。
-  - **其余放入 `mods/fvtt-world-importer/` 的任何文件（包括 `DESIGN.md`、`docs/`、`tests/`、`.json`/`.zip` 测试样本）都会被打包进发布 ZIP，且会被 `verify-host` 编译/加载。**
-  - **M2 详细设计文档**：必须放置于 `mods/fvtt-world-importer/README.md`（不打包进 ZIP，仅做 UTF-8 无 BOM 检查）；禁止在 `mods/fvtt-world-importer/` 下新增 `DESIGN.md` 或 `docs/`。
-  - **M3–M5 / E2E 自动化测试与样本**：Python / GDScript 测试与测试夹具放置于 `shared/tools/tests/`，临时验证样本与输出放置于 `build/fvtt-world-importer/` 或 `.cache/test_tmp/`；禁止在 `mods/fvtt-world-importer/` 下创建 `tests/` 或测试样本文件。
-  - **编码与路径**：本目录所有 `.json`、`.gd`、`.md`、`.cfg` 必须为 UTF-8 无 BOM 且使用 LF（`\n`）换行；严禁硬编码本机绝对路径（统一使用 `<FUVTT_INSTALL_DIR>`、`<FUS_REPO_DIR>`、`<GODOT_BIN>` 占位符）。
-- **`fu_sdk` 防腐层调用约束**：
-  - 严禁在业务代码中直接拼装底层 `world.entity_state`、`world.members`、`fus.floor_layers.v2` 图层结构或硬编码 `res://scenes/entities/components/...` 路径。
-  - 严禁向 `sprite_path` 写入 `user://` 路径（宿主仅接受 `""`、`asset://<sha256>.<ext>` 或 `res://` 贴图）。
-  - 遵循两阶段导入顺序：先写入墙体/门窗/空气挖空/文字/矢量并调用 `builder.finish_geometry_preview()`，再归档图片并写入地图与棋子。
-  - `inspect_import()` 返回值须在 `session.ok_inspect(...)` 基础上补齐 `name`、`source_bytes`、`decoded_bytes`、`unique_images` 与完整 12 项 `counts` 键，确保宿主 `ImportConfirmation` 正常读取。
+## 2. 核心不变量
 
-## 3. 当前进度
+- **编码与路径**：全部源码、配置与文档必须为 UTF-8 无 BOM + LF（`\n`）换行；禁止写入本机绝对路径（统一使用 `<FUS_REPO_DIR>`、`<FUS_DEV_DIR>`、`<FUVTT_INSTALL_DIR>`、`<GODOT_BIN>` 占位符）。
+- **脚本隔离**：`entry.gd` 与 `src/*.gd` 禁止全局 `class_name`、禁止 `preload()`、禁止直接调用不安全裸 `JSON.parse_string()`；`src/*.gd` 之间无顶层 `load()`，由 `entry.gd` 按运行目录相对加载并注入依赖。
+- **SDK 边界**：通过 `lib/fu_sdk/v1.gd`（开发态自动回退 `../../shared/sdk/fu_sdk/v1.gd`）构建世界与组件；遵守两阶段导入（先几何 + `finish_geometry_preview()`，再资产与实体）和 `16 / 24 / 30 MiB` 体积预算；不在 `sprite_path` 写入 `user://`。
+- **双代际兼容与规则隔离**：对 D&D 5e 通过 3 项运行时探针同时兼容 Pre-L1、L1 双写与 L1-only 宿主；对 PF2e 保持严格 D&D 隔离（仅写通用棋子、装饰物件与 `auto_bridge = false` 属性气泡）。
 
-- [x] M1：插件命名（`fvtt-world-importer` / `fvtt_world_importer`）、目录初始化、`plugin.json` / `AGENTS.md` / `entry.gd` 基线与 `validate` / `build` / `verify-host` 通关
-- [x] M2：FVTT 世界包技术调研与详细实现方案文档（`mods/fvtt-world-importer/README.md`）
-- [x] M3：FVTT 双输入源（`.zip` / 解压目录 `world.json`）、NeDB/LevelDB 解析与场景/角色/怪物规范化
-- [x] M4：Fu VTT 场景几何/地板/角色与怪物资源映射、图片资产发布与完整 `entry.gd` 集成
-- [x] M5：针对 `bgdia` 解压目录与 `.zip` 压缩包的 E2E 验证、异常边界测试与发布加固
+## 3. 常用校验、构建与测试命令
 
-## 4. 校验、构建与本地联调命令
-
-在工作区根目录下执行以下命令（构建输出统一位于 `build/fvtt-world-importer/`，缓存位于 `.cache/`，客户端与引擎路径从根目录 `.env.local` 读取）：
+在 `<fuvtt-forge>` 工作区根目录执行（依赖 `<fuvtt-forge>/.env.local` 配置；独立检出时可通过 `FUVTT_FORGE_ROOT` 指定工具链根目录）：
 
 ```powershell
-# 1. 静态契约门禁校验（对齐 C# PluginPackageJob 强门禁）
+# 静态校验、确定性打包（.zip / .fup）与无头宿主验证
 python shared/tools/fuvtt_cli.py validate fvtt-world-importer
-
-# 2. 确定性打包（自动将 shared/sdk/fu_sdk/ 内嵌至包内 lib/fu_sdk/）
 python shared/tools/fuvtt_cli.py build fvtt-world-importer
+python shared/tools/fuvtt_cli.py verify-host fvtt-world-importer --fus-repo auto
 
-# 3. Godot 4.8-beta1 Mono 真机无头编译与导入回合验收（隔离证据收敛于 build/fvtt-world-importer/verify_evidence/）
-python shared/tools/fuvtt_cli.py verify-host fvtt-world-importer
-python shared/tools/fuvtt_cli.py verify-host fvtt-world-importer --sample <path-to-zip-or-world.json>
+# 运行本插件全部单元测试与 4 层 E2E 套件
+python -m unittest discover -s mods/fvtt-world-importer/tests -v
 
-# 4A. 本地 HTTP 托管热更新流（配合 --bump-dev 在客户端插件面板“检查更新”免重启生效）
-python shared/tools/fuvtt_cli.py build fvtt-world-importer --bump-dev
-python shared/tools/fuvtt_cli.py serve
-
-# 4B. 离线原子直写同步流（写入 <FUVTT_INSTALL_DIR>/FUS_Data/session_plugins/ 并更新 registry.json）
-python shared/tools/fuvtt_cli.py sync fvtt-world-importer
-
-# 5. 运行工具链与插件自动化测试
-python -m unittest discover -s shared/tools/tests
+# 单向同步至 FUS 开发仓（含 --precheck 预检）
+python shared/tools/fuvtt_cli.py sync-upstream --help
 ```
 
-## 5. 所需共享文档（按需引用）
+## 4. 按需读取文档索引
 
-开发本插件时，按当前任务仅读取所需文档，禁止全量无关加载：
+开发或审查时仅打开与当前任务相关的文档，避免全量加载无关上下文：
 
-- 防腐层 SDK 接口说明：`@../../shared/sdk/README.md`
-- 插件入口与清单规范：`@../../shared/docs/plugin-lifecycle.md`
-- 场景、迷雾、高度与权限接口：`@../../shared/docs/desktop-and-scene-api.md`
-- 宏系统钩子与规则数据适配：`@../../shared/docs/macro-and-rules.md`
-- 内测版本变动与兼容性记录：`@../../shared/docs/playtest-notes.md`
+| 文档路径 | 内容范围 |
+| :--- | :--- |
+| `docs/architecture.md` | 运行时边界、宿主双代际三探针、9 脚本职责与公共签名、`inspect_import` 契约 |
+| `docs/fvtt-parsing.md` | ZIP/目录双源解析、LevelDB/Snappy/NeDB、Adventure `packs/` 提取与规范化模型 |
+| `docs/mapping-and-assets.md` | 两阶段导入不变量、场景/墙门光映射、角色/怪物/气泡/实体库与图片管线 |
+| `docs/testing-and-errors.md` | 18 项异常边界矩阵、环境变量配置与 7 套测试执行指南 |
+| `docs/plans/pf2e-multi-ruleset-blueprint.md` | PF2e 与多规则集 Pull 水合源数据契约（Phase 1 规格与 Phase 2 宿主 TODO，未开工） |
+| `../../shared/sdk/README.md` | 防腐层 `fu_sdk` 接口说明（35 脚本锁） |
+| `../../shared/docs/plugin-lifecycle.md` | Fu vtt 会话导入插件生命周期与清单规范 |
+| `../../shared/docs/desktop-and-scene-api.md` | 场景、迷雾、高度与权限接口参考 |
+| `../../shared/docs/macro-and-rules.md` | 障碍物烘焙与规则数据适配说明 |
+| `../../shared/docs/playtest-notes.md` | Steam Playtest 版本变动与兼容性记录 |
